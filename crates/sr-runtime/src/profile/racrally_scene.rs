@@ -1703,6 +1703,30 @@ impl Native {
     }
 }
 
+/// The player's damage in the log, every two seconds while it grows (car record +16Ch.., 32 bits = 100%; +1B0h, the
+/// front's, decides the headlights +1Ch; `28702`: none in race kind 3 with `[72559]` set).
+fn log_damage(m: &Machine) {
+    static LAST: Mutex<Option<(std::time::Instant, [u32; 21])>> = Mutex::new(None);
+    let car = m.img.link(CARS) + (rd(m.img.link(PLAYER)) << 10);
+    let now: [u32; 21] = std::array::from_fn(|i| rd(car + 0x16c + 4 * i as u32));
+    let mut last = LAST.lock().unwrap();
+    if last.as_ref().is_some_and(|(at, was)| at.elapsed().as_secs_f64() < 2.0 || *was == now) {
+        return;
+    }
+    *last = Some((std::time::Instant::now(), now));
+    let percent = |v: u32| v as f64 / u32::MAX as f64 * 100.0;
+    let all: Vec<String> = now.iter().map(|&v| format!("{:.2}", percent(v))).collect();
+    crate::info!(
+        "rac damage: front {:.3}%, headlights {}, race kind {}, no damage {}, counted {}; all: {}",
+        percent(now[17]),
+        rd(car + 0x1c),
+        rd(m.img.link(RACE)),
+        rd8(m.img.link(0x72559)),
+        rd(car + 0x160),
+        all.join(" ")
+    );
+}
+
 /// The main view's backdrop: under the native view, its fill with the key instead, and the world's pictures keyed.
 fn backdrop(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
     // diagnostics: the player's headlights, 0 (both broken) to 3, as crashes leave them
@@ -1721,6 +1745,7 @@ fn backdrop(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
     if rd(m.img.link(IN_MIRROR)) != 0 {
         return HookResult::Resume(tramp);
     }
+    log_damage(m);
     let mm: &Machine = m;
     let keyed = with_native(|n| {
         if !n.on || n.failed {
