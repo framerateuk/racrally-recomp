@@ -119,9 +119,27 @@ pub struct Tab {
     pub page: usize,
 }
 
+/// The pause menu: a small panel in the settings' place (`Menu::pause`), opened by the application. Resume,
+/// Settings (the usual panel; closing it comes back here) and Retire, which asks once more.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Pause {
+    /// The selected line of `PAUSE_LINES`.
+    row: usize,
+    /// Asking whether to retire.
+    confirm: bool,
+    /// The settings are shown over it.
+    settings: bool,
+}
+
+const PAUSE_LINES: [&str; 3] = ["Resume", "Settings", "Retire from stage"];
+
 #[derive(Default, Debug)]
 pub struct Menu {
     pub open: bool,
+    /// The pause menu, while the overlay is open with it.
+    pause: Option<Pause>,
+    /// "Retire" was chosen and confirmed (the application takes it).
+    pub retire: bool,
     pub tab: usize,
     /// The selected row of the tab (an option or a group, shown).
     pub row: usize,
@@ -350,6 +368,64 @@ impl Menu {
         self.tabs.get(self.tab)?.rows.get(self.row)
     }
 
+    /// Open the pause menu, "Resume" selected (nothing if the overlay is open).
+    pub fn pause(&mut self) {
+        if !self.open {
+            self.open = true;
+            self.ext = false;
+            self.status.clear();
+            self.pause = Some(Pause::default());
+        }
+    }
+
+    /// The pause menu, if it is what the overlay shows now.
+    fn pause_shown(&self) -> Option<Pause> {
+        self.pause.filter(|p| self.open && !p.settings)
+    }
+
+    /// Close the settings: back to the pause menu they were opened from, or to the game.
+    fn close(&mut self) {
+        match &mut self.pause {
+            Some(p) if p.settings => p.settings = false,
+            _ => {
+                self.pause = None;
+                self.open = false;
+            }
+        }
+    }
+
+    fn open_settings(&mut self) {
+        self.status.clear();
+        if !self.tabs.get(self.tab).is_some_and(|t| t.selectable().contains(&self.row)) {
+            self.row = self.first_row();
+        }
+    }
+
+    /// A key pressed in the pause menu.
+    fn pause_key(&mut self, mut p: Pause, code: u8, ext: bool) {
+        let n = PAUSE_LINES.len();
+        match (code, ext, p.confirm) {
+            (0x01, false, false) => return self.close(), // Esc (B, Menu)
+            (0x01 | 0x31, false, true) => p.confirm = false, // Esc / N: no
+            (0x1c | 0x15, false, true) => {
+                // Enter (A) / Y: yes
+                self.retire = true;
+                return self.close();
+            }
+            (0x48, true, false) => p.row = (p.row + n - 1) % n,
+            (0x50, true, false) => p.row = (p.row + 1) % n,
+            (0x1c, false, false) if p.row == 0 => return self.close(),
+            (0x1c, false, false) if p.row == 2 => p.confirm = true,
+            (0x1c | TOGGLE_SCANCODE, false, _) => {
+                p.confirm = false;
+                p.settings = true;
+                self.open_settings();
+            }
+            _ => {}
+        }
+        self.pause = Some(p);
+    }
+
     /// One scancode byte from the keyboard (set 1, E0 prefixes as separate bytes).
     /// Returns true if the overlay took it (it must not reach the game).
     pub fn key(&mut self, sc: u8) -> bool {
@@ -357,19 +433,25 @@ impl Menu {
             self.ext = true;
             return self.open;
         }
-        if self.open && self.text_key(sc) {
+        let paused = self.pause_shown();
+        if self.open && paused.is_none() && self.text_key(sc) {
             return true;
         }
         let ext = std::mem::take(&mut self.ext);
         let make = sc & 0x80 == 0;
         let code = sc & 0x7f;
-        if code == TOGGLE_SCANCODE && !ext {
+        if let Some(p) = paused {
             if make {
-                self.open = !self.open;
-                self.status.clear();
-                if self.open && !self.tabs.get(self.tab).is_some_and(|t| t.selectable().contains(&self.row)) {
-                    self.row = self.first_row();
-                }
+                self.pause_key(p, code, ext);
+            }
+            return true;
+        }
+        if code == TOGGLE_SCANCODE && !ext {
+            if make && self.open {
+                self.close();
+            } else if make {
+                self.open = true;
+                self.open_settings();
             }
             return true;
         }
@@ -380,7 +462,7 @@ impl Menu {
             return true;
         }
         match (code, ext) {
-            (0x01, false) => self.open = false,                 // Esc (B)
+            (0x01, false) => self.close(),                      // Esc (B)
             (0x48, true) => self.move_row(-1),                  // Up
             (0x50, true) => self.move_row(1),                   // Down
             (0x4b, true) => self.left_right(-1),                // Left
@@ -837,6 +919,43 @@ fn paint_menu(menu: &Menu, lay: &Layout) -> Canvas {
     c
 }
 
+/// The pause menu's panel (with its drop shadow), in dots.
+fn paint_pause(p: Pause) -> Canvas {
+    const COLUMNS: i32 = 28;
+    let inner = COLUMNS * ADVANCE - 1;
+    let (w, h) = (inner + 2 * PAD, 26 + 3 * PAUSE_ROW + 20);
+    let mut c = Canvas::new(w + SHADOW, h + SHADOW);
+    c.fill(w, SHADOW, SHADOW, h, SHADE);
+    c.fill(SHADOW, h, w - SHADOW, SHADOW, SHADE);
+    c.fill(0, 0, w, h, PANEL);
+    c.fill(0, 0, w, 1, BORDER);
+    c.fill(0, h - 1, w, 1, BORDER);
+    c.fill(0, 1, 1, h - 2, BORDER);
+    c.fill(w - 1, 1, 1, h - 2, BORDER);
+    let centred = |c: &mut Canvas, y: i32, s: &str, col: Rgba| c.text((w - font::width(s)) / 2, y, s, col);
+    centred(&mut c, TITLE_Y, if p.confirm { "RETIRE" } else { "PAUSED" }, WHITE);
+    c.fill(PAD, 19, inner, 1, SEPARATOR);
+    if p.confirm {
+        centred(&mut c, 26 + PAUSE_ROW / 2 + 3, "Retire from this stage?", HINT);
+        centred(&mut c, 26 + 3 * PAUSE_ROW / 2 + 5, "A / ENTER = YES", LABEL);
+    } else {
+        for (i, line) in PAUSE_LINES.iter().enumerate() {
+            let y = 24 + i as i32 * PAUSE_ROW;
+            if i == p.row {
+                c.fill(PAD - 4, y, inner + 8, PAUSE_ROW, BAR);
+            }
+            centred(&mut c, y + (PAUSE_ROW - CAP) / 2, line, if i == p.row { WHITE } else { LABEL });
+        }
+    }
+    let sep = 24 + 3 * PAUSE_ROW + 4;
+    c.fill(PAD, sep, inner, 1, SEPARATOR);
+    centred(&mut c, sep + 6, if p.confirm { "B / ESC = NO" } else { "A SELECT    B RESUME" }, MUTED);
+    c
+}
+
+/// Pitch of the pause menu's lines.
+const PAUSE_ROW: i32 = 14;
+
 /// The tab's rows shown; scrolled (with a line saying what is out of view) only when the
 /// window is too small for them.
 fn paint_list(c: &mut Canvas, menu: &Menu, tab: &Tab, lay: &Layout) {
@@ -1037,10 +1156,15 @@ impl Painter {
                 if let Ok(dim) = rt.CreateSolidColorBrush(&color(0.0, 0.0, 0.0, 0.45), None) {
                     rt.FillRectangle(&rect(0.0, 0.0, w as f32, h as f32), &dim);
                 }
-                let lay = Layout::new(menu, size.0, size.1);
-                let c = paint_menu(menu, &lay);
-                let s = lay.scale as i32;
-                blit(&rt, &c, (w - lay.width * s) / 2, (h - lay.height * s) / 2, s);
+                let (c, s) = match menu.pause_shown() {
+                    // (a size larger than the settings: few words, read from further away)
+                    Some(p) => (paint_pause(p), ui_scale(size.1) as i32 + 1),
+                    None => {
+                        let lay = Layout::new(menu, size.0, size.1);
+                        (paint_menu(menu, &lay), lay.scale as i32)
+                    }
+                };
+                blit(&rt, &c, (w - (c.w - SHADOW) * s) / 2, (h - (c.h - SHADOW) * s) / 2, s);
             } else {
                 let s = ui_scale(size.1) as i32;
                 let c = paint_label("F12 / BACK: SETTINGS", WHITE);
@@ -1159,6 +1283,55 @@ mod tests {
         assert_eq!(m.tabs[0].group_len(3), 2);
         press(&mut m, &[0x01]);
         assert!(!m.open);
+    }
+
+    #[test]
+    fn pause_menu() {
+        const ESC: u8 = 0x01;
+        const ENTER: u8 = 0x1c;
+        let mut m = sample();
+        m.pause();
+        assert!(m.open && m.pause_shown().is_some());
+        press(&mut m, &[ENTER]); // Resume is selected at first
+        assert!(!m.open && !m.retire);
+        assert!(m.key(ENTER) == false, "closed: the game's keys again");
+        m.pause();
+        press(&mut m, &[ESC]);
+        assert!(!m.open && !m.retire);
+        // the settings, by A on their line and by F12; closing them comes back to the pause menu
+        m.pause();
+        press(&mut m, &DOWN);
+        for open in [ENTER, TOGGLE_SCANCODE] {
+            for close in [ESC, TOGGLE_SCANCODE] {
+                press(&mut m, &[open]);
+                assert!(m.open && m.pause_shown().is_none());
+                press(&mut m, &[close]);
+                assert!(m.open && m.pause_shown().is_some());
+            }
+        }
+        // retire: no, then yes; up from the first line is the last
+        press(&mut m, &UP);
+        press(&mut m, &UP);
+        press(&mut m, &[ENTER]);
+        assert!(m.open && !m.retire && m.pause_shown().unwrap().confirm);
+        press(&mut m, &DOWN); // nothing to move in the question
+        press(&mut m, &[ESC]);
+        assert!(m.open && !m.retire && !m.pause_shown().unwrap().confirm);
+        press(&mut m, &[ENTER, ENTER | 0x80, ENTER]);
+        assert!(!m.open && m.retire);
+        // the settings by themselves close to the game, whatever the pause menu did before
+        press(&mut m, &[TOGGLE_SCANCODE]);
+        assert!(m.open && m.pause_shown().is_none());
+        press(&mut m, &[ESC]);
+        assert!(!m.open && m.changed.is_empty());
+        // the texts fit the panel
+        for confirm in [false, true] {
+            let c = paint_pause(Pause { confirm, ..Default::default() });
+            assert!(c.px[(c.h / 2 * c.w) as usize][3] == 255);
+        }
+        for s in ["Retire from this stage?", "A SELECT    B RESUME", "A / ENTER = YES", "B / ESC = NO"].into_iter().chain(PAUSE_LINES) {
+            assert!(font::width(s) <= 28 * ADVANCE && s.chars().all(|c| font::find(c).is_some()), "{s}");
+        }
     }
 
     #[test]

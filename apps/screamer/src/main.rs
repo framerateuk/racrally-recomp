@@ -413,8 +413,12 @@ pub(crate) fn racrally_pad(player: &sr_input::PadSettings) -> sr_input::PadSetti
     }
 }
 
-/// RAC Rally's keys on the controller: A = Enter, B = P (pause) in a stage and Esc (back) in the menus (`HIO_B_KEY`),
-/// X = Y (the answer to "Retire (y/n)"), Y = C (camera), Menu = Esc, View = F12 (the settings), LB / RB = Page Up / Down
+/// RAC Rally's Menu (Start) button, a code of its own (no key has it): the pause menu while driving, else Esc
+/// (`key_event`).
+const RAC_START_KEY: u8 = 0x7a;
+
+/// RAC Rally's keys on the controller: A = Enter, B = Esc (back) in the menus and nothing while driving (`HIO_B_KEY`),
+/// X = Y (the answer to "Retire (y/n)" from the keyboard's Esc), Y = C (camera), Menu = `RAC_START_KEY`, View = F12 (the settings), LB / RB = Page Up / Down
 /// (the settings' tabs; the game does not get them, `key_event`), the D-pad = arrows.
 fn racrally_keys() -> Vec<(sr_input::Source, u8, bool)> {
     use sr_input::Source;
@@ -423,7 +427,7 @@ fn racrally_keys() -> Vec<(sr_input::Source, u8, bool)> {
         (Source::Button(0x2000), HIO_B_KEY, false),
         (Source::Button(0x4000), 0x15, false),
         (Source::Button(0x8000), 0x2e, false),
-        (Source::Button(0x0010), 0x01, false),
+        (Source::Button(0x0010), RAC_START_KEY, false),
         (Source::Button(0x0020), 0x58, false),
         (Source::Button(0x0100), 0x49, true),
         (Source::Button(0x0200), 0x51, true),
@@ -883,7 +887,22 @@ fn main() -> ExitCode {
                     rumble: false,
                 },
                 Box::new(|j, connected| sr_runtime::joystick::GAMEPORT.set(j.axes, j.buttons, connected)),
-                Box::new(sr_runtime::events::push_scancode),
+                // (no overlay here: RAC Rally's Menu button while driving is the pause menu's "Retire", confirmed)
+                Box::new(|sc| match sc {
+                    RAC_START_KEY if sr_runtime::profile::racrally::can_pause() => {
+                        // (SR_RAC_HOLD=1: held for five seconds and on again instead)
+                        if std::env::var_os("SR_RAC_HOLD").is_some() {
+                            sr_runtime::events::MENU_OPEN.store(true, std::sync::atomic::Ordering::Relaxed);
+                            std::thread::spawn(|| {
+                                std::thread::sleep(std::time::Duration::from_secs(5));
+                                sr_runtime::events::MENU_OPEN.store(false, std::sync::atomic::Ordering::Relaxed);
+                            });
+                        } else {
+                            sr_runtime::profile::racrally::retire();
+                        }
+                    }
+                    _ => sr_runtime::events::push_scancode(sc),
+                }),
                 Box::new(|msg| log::write(Level::Info, format_args!("input: {msg}"))),
             )
         });
@@ -985,7 +1004,21 @@ fn main() -> ExitCode {
             let (taken, opened) = {
                 let mut m = overlay.lock().unwrap();
                 let was_open = m.open;
-                let taken = m.key(sc);
+                let taken = if racrally && matches!(sc & 0x7f, HIO_B_KEY | RAC_START_KEY) && (was_open || sc == RAC_START_KEY && sr_runtime::profile::racrally::can_pause()) {
+                    // B and Menu: back in the settings and the pause menu; Menu opens that while driving
+                    if was_open {
+                        m.key(sc & 0x80 | 0x01);
+                    } else {
+                        sr_runtime::profile::racrally::clear_pause();
+                        m.pause();
+                    }
+                    true
+                } else {
+                    m.key(sc)
+                };
+                if std::mem::take(&mut m.retire) {
+                    sr_runtime::profile::racrally::retire();
+                }
                 if !m.changed.is_empty() {
                     if let Some(ctx) = menu_ctx.get() {
                         menu::apply(ctx, &mut m);
@@ -1003,6 +1036,7 @@ fn main() -> ExitCode {
                         crt_menu::closed(ctx, &mut m);
                     }
                 }
+                sr_runtime::events::MENU_OPEN.store(m.open, std::sync::atomic::Ordering::Relaxed);
                 (taken, !was_open && m.open)
             };
             let keyboard = keyboard_cell.get();
@@ -1024,21 +1058,23 @@ fn main() -> ExitCode {
             if racrally && matches!(sc & 0x7f, 0x49 | 0x51) {
                 return;
             }
-            // Hi-Octane's B (HIO_B_KEY): the missile's key in a race, Esc (back) in the menus; let go as pressed
-            if sc & 0x7f == HIO_B_KEY {
-                static PRESSED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+            // Hi-Octane's B (HIO_B_KEY): the missile's key in a race, Esc (back) in the menus; let go as pressed.
+            // RAC Rally's B and Menu: Esc, B nothing while driving (Menu: the pause menu, above)
+            if matches!(sc & 0x7f, HIO_B_KEY | RAC_START_KEY) {
+                static HELD: [std::sync::atomic::AtomicU8; 2] = [const { std::sync::atomic::AtomicU8::new(0) }; 2];
+                let pressed = &HELD[(sc & 0x7f == RAC_START_KEY) as usize];
                 let k = if sc & 0x80 == 0 {
                     let k = if sr_runtime::profile::hioctane::in_race() {
                         0x2d
-                    } else if sr_runtime::profile::racrally::in_stage() {
-                        0x19 // RAC Rally: pause
+                    } else if racrally && sr_runtime::profile::racrally::can_pause() {
+                        return;
                     } else {
                         0x01
                     };
-                    PRESSED.store(k, std::sync::atomic::Ordering::Relaxed);
+                    pressed.store(k, std::sync::atomic::Ordering::Relaxed);
                     k
                 } else {
-                    match PRESSED.swap(0, std::sync::atomic::Ordering::Relaxed) {
+                    match pressed.swap(0, std::sync::atomic::Ordering::Relaxed) {
                         0 => return,
                         k => k | 0x80,
                     }

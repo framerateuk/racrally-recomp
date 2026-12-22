@@ -83,6 +83,10 @@ fn shared() -> Arc<Mutex<Shared>> {
 /// does not jump when it continues.
 pub static PAUSED: AtomicBool = AtomicBool::new(false);
 
+/// The settings or the pause menu are open (set by the application), for the games that hold themselves
+/// (RAC Rally: `profile::racrally::hold`).
+pub static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+
 /// Hold interrupt delivery (ticks keep counting and are delivered afterwards): the runtime
 /// is running guest code of its own (an extra drawn frame).
 pub static DEFER: AtomicBool = AtomicBool::new(false);
@@ -401,6 +405,11 @@ impl Scheduler {
             }
             last.set(Some((anchor, crate::time::virtual_ticks())));
         });
+    }
+
+    /// The game stood still for `held`: cooperative delivery goes on as if that time had not passed.
+    pub fn skip_time(&self, held: Duration) {
+        COOPERATIVE.with(|l| l.set(l.get().map(|(anchor, ticks)| (anchor + held, ticks))));
     }
 
     /// The time the timer function `callback` was last due (as `cooperative_until` counts) and the time between its

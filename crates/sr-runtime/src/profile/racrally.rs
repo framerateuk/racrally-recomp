@@ -12,7 +12,7 @@
 //! * the joystick: the gameport's timing loop (`1ee21`) replaced by the controller's position;
 //! * DOS memory: the game takes 400 KB as a plain buffer, given as ordinary memory (`dos_block`).
 
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use crate::Machine;
@@ -30,6 +30,52 @@ static IN_STAGE: AtomicBool = AtomicBool::new(false);
 
 pub fn in_stage() -> bool {
     IN_STAGE.load(Relaxed)
+}
+
+/// The stage's pictures since the driving last looked at its pause and retire keys (`driving_keys`).
+static SINCE_KEYS: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// Whether a stage is being driven: the game would take its own pause key now (not in the demo, a replay, the menus).
+/// `SR_RAC_PAUSE_ANYWHERE=1`: always (tests: a window under software Direct3D takes minutes to reach a stage).
+pub fn can_pause() -> bool {
+    static ANYWHERE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    in_stage() && SINCE_KEYS.load(Relaxed) < 10 || *ANYWHERE.get_or_init(|| std::env::var_os("SR_RAC_PAUSE_ANYWHERE").is_some())
+}
+
+/// What the pause menu asks of the driving's next step: nothing, or one of these.
+static ASKED: AtomicU32 = AtomicU32::new(0);
+const CLEAR: u32 = 1;
+const RETIRE: u32 = 2;
+const RETIRE_NOW: u32 = 3;
+
+/// The pause menu opens: the game's own pause and "Retire (y/n)" (from the keyboard) are over when it closes.
+pub fn clear_pause() {
+    ASKED.store(CLEAR, Relaxed);
+}
+
+/// "Retire" was confirmed in the pause menu.
+pub fn retire() {
+    crate::info!("retire (pause menu)");
+    ASKED.store(RETIRE, Relaxed);
+}
+
+/// The driving's look at P and Esc (`2a7ba`; `[10292c]`: 1 paused, 2 asking "Retire (y/n)"). Retiring from the pause
+/// menu goes the game's own way after its Y: the sounds end as when it asks (`2a845`), and at the next step the answer
+/// (`2a85b`).
+fn driving_keys(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
+    SINCE_KEYS.store(0, Relaxed);
+    let asked = ASKED.swap(0, Relaxed);
+    if asked != 0 {
+        unsafe { mem::wr32(m.img.link(0x10292c), 0) };
+    }
+    match asked {
+        RETIRE => {
+            ASKED.store(RETIRE_NOW, Relaxed);
+            HookResult::Resume(m.img.link(0x2a845))
+        }
+        RETIRE_NOW => HookResult::Resume(m.img.link(0x2a85b)),
+        _ => HookResult::Resume(tramp),
+    }
 }
 
 /// Functions and loops the game waits in (at their first instruction): the tick counter's reader, the last key taken
@@ -91,6 +137,7 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
     }
     super::racrally_scene::install(m)?;
     m.install_observer("automatic gears: 1st from neutral", 0x2bdfe, auto_first)?;
+    m.install_observer("driving: pause and retire keys", 0x2a7ba, driving_keys)?;
     m.install_observer("menus: joystick looked at", 0x1c154, menu_stick)?;
     m.install_observer("menus: joystick repeat", 0x1c1d5, menu_repeat)?;
     m.install_hook("joystick: gameport timing", 0x1ee21, &[0x66, 0xba, 0x01, 0x02, 0x33, 0xc0, 0xee], gameport)?;
@@ -326,6 +373,37 @@ fn show(m: &Machine) {
     crate::stop_point(m);
 }
 
+/// While the settings or the pause menu are open the game stands still: no ticks, no sound, the same moment shown
+/// again (so the graphics options show on it at once). Its clock goes on where it stopped. The time it stood.
+fn hold(m: &Machine) -> Duration {
+    let open = || crate::events::MENU_OPEN.load(Relaxed);
+    if !open() {
+        return Duration::ZERO;
+    }
+    let start = Instant::now();
+    crate::info!("game paused (settings, pause menu)");
+    crate::events::PAUSED.store(true, Relaxed);
+    if let Some(a) = &m.audio {
+        a.set_paused(true);
+    }
+    while open() {
+        let t = Instant::now();
+        show(m);
+        // (the display does not wait with VSync off)
+        std::thread::sleep(Duration::from_millis(8).saturating_sub(t.elapsed()));
+    }
+    if let Some(a) = &m.audio {
+        a.set_paused(false);
+    }
+    crate::events::PAUSED.store(false, Relaxed);
+    let held = start.elapsed();
+    if let Some(s) = m.sched.as_ref() {
+        s.skip_time(held);
+    }
+    crate::info!("game resumed after {:.1} s", held.as_secs_f32());
+    held
+}
+
 fn since_shown() -> Duration {
     SHOWN.with(|s| s.get()).map_or(Duration::MAX, |t| t.elapsed())
 }
@@ -334,6 +412,7 @@ fn since_shown() -> Duration {
 /// shown again now and then (the settings over it, its palette).
 fn wait(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
     if deliver(m) {
+        hold(m);
         if WAITED.with(|w| w.get()).is_some_and(|t| t.elapsed() < Duration::from_micros(300)) {
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -367,6 +446,8 @@ fn retrace_end(_: &mut Machine, _: &mut HookFrame, _: u32) -> HookResult {
 /// After the page flip's int 10h 4F07h.
 fn page_flip(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
     IN_STAGE.store(false, Relaxed);
+    SINCE_KEYS.store(u32::MAX, Relaxed);
+    ASKED.store(0, Relaxed);
     super::racrally_scene::shown_all();
     show(m);
     deliver(m);
@@ -381,6 +462,7 @@ fn page_flip(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
 /// its first frame can be drawn, up to two refreshes ahead of its time (Hi-Octane's way: `hioctane::present`).
 fn stage_picture(m: &mut Machine, _: &mut HookFrame, _: u32) -> HookResult {
     IN_STAGE.store(true, Relaxed);
+    SINCE_KEYS.store(SINCE_KEYS.load(Relaxed).saturating_add(1), Relaxed);
     let step = last_step(m).filter(|_| crate::interp::enabled() && super::racrally_scene::smooth_active());
     if let Some((at, period)) = step {
         super::racrally_scene::present();
@@ -389,6 +471,7 @@ fn stage_picture(m: &mut Machine, _: &mut HookFrame, _: u32) -> HookResult {
         crate::vga::frame_until(Some(next));
         SHOWN.with(|s| s.set(Some(Instant::now())));
         crate::stop_point(m);
+        let next = next + hold(m);
         super::racrally_scene::shown_all();
         std::thread::sleep(next.saturating_duration_since(Instant::now() + Duration::from_millis(40)));
         deliver_until(m, next.max(Instant::now()));
@@ -398,6 +481,7 @@ fn stage_picture(m: &mut Machine, _: &mut HookFrame, _: u32) -> HookResult {
     std::thread::sleep(Duration::from_millis(10).saturating_sub(since_shown()));
     super::racrally_scene::present();
     show(m);
+    hold(m);
     super::racrally_scene::shown_all();
     deliver(m);
     HookResult::Resume(m.img.link(0x21067))
