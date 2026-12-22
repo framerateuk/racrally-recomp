@@ -12,6 +12,11 @@ use crate::mem;
 static FRAME: AtomicU64 = AtomicU64::new(0);
 
 pub fn frame(m: &Machine) {
+    frame_with(m, &[]);
+}
+
+/// The same with more memory (address, size), as `mem_<address>.bin`.
+pub fn frame_with(m: &Machine, extra: &[(u32, u32)]) {
     let n = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
     static SPEC: std::sync::OnceLock<Option<(String, Vec<u64>)>> = std::sync::OnceLock::new();
     let Some((dir, frames)) = SPEC.get_or_init(|| {
@@ -32,6 +37,10 @@ pub fn frame(m: &Machine) {
         let bytes = unsafe { mem::slice(o.addr, o.size) };
         let _ = std::fs::write(out.join(format!("obj{}_{:x}.bin", o.number, o.link_base)), bytes);
         let _ = writeln!(map, "obj{} {:#x} {:#x} {:#x}", o.number, o.addr, o.link_base, o.size);
+    }
+    for &(base, size) in extra {
+        let _ = std::fs::write(out.join(format!("mem_{base:08x}.bin")), unsafe { mem::slice(base, size) });
+        let _ = writeln!(map, "mem {base:#x} 0 {size:#x}");
     }
     for (base, size) in m.dpmi.regions() {
         if !mem::readable(base, size.min(4096)) {

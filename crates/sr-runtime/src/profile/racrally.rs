@@ -82,6 +82,10 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
         m.install_observer(name, at, wait)?;
     }
     m.install_observer("speed test", 0x279a7, speed_test)?;
+    // the survey's memory dumps (`SR_HIO_DUMP`): a stage's main view is drawn, the mirror and the HUD are not yet
+    if std::env::var_os("SR_HIO_DUMP").is_some() {
+        m.install_observer("survey: main view drawn", 0x37165, survey)?;
+    }
     m.install_observer("automatic gears: 1st from neutral", 0x2bdfe, auto_first)?;
     m.install_observer("menus: joystick looked at", 0x1c154, menu_stick)?;
     m.install_observer("menus: joystick repeat", 0x1c1d5, menu_repeat)?;
@@ -92,6 +96,13 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
     Ok(())
 }
 
+fn survey(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
+    // and the 400 KB buffer: the stage's sections near the car (eight blocks of 16)
+    let buffer = unsafe { mem::rd32(m.img.link(0x80330)) };
+    super::hioctane_survey::frame_with(m, &[(buffer, DOS_BUFFER)]);
+    HookResult::Resume(tramp)
+}
+
 /// The start-up's speed test (`27952`, three times a second long): how many times a second a full screen is cleared and
 /// copied at each of the three picture sizes; more than 64 at the largest gives full detail (`[76365]` = 0). It would
 /// wait for a clock that only moves where the game waits (and a modern PC has nothing to prove): 200, at once.
@@ -100,12 +111,14 @@ fn speed_test(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
     HookResult::Resume(m.img.link(0x279e2))
 }
 
+/// The size of the buffer below.
+const DOS_BUFFER: u32 = 0x64000;
+
 /// DPMI 0100h for 6400h paragraphs: the game uses them as a buffer at their linear address (`[80330]`: film frames,
 /// a stage's sounds), and only the first bytes as DOS memory (the VESA calls' block, by its segment `[8032e]`). A
 /// small DOS block for the second, ordinary memory for the first.
 fn dos_block(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
-    const SIZE: u32 = 0x64000;
-    match (m.lowmem.alloc(0x40), mem::alloc_guest(SIZE)) {
+    match (m.lowmem.alloc(0x40), mem::alloc_guest(DOS_BUFFER)) {
         (Some((seg, _)), Some(buffer)) => {
             let sel = m.selector_for_segment(seg);
             unsafe {
@@ -114,7 +127,7 @@ fn dos_block(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
                 mem::wr32(m.img.link(0x80330), buffer);
             }
             f.eflags &= !1;
-            crate::debug!("DOS memory: segment {seg:04x}h for the VESA calls, the {SIZE:#x} byte buffer at {buffer:#x}");
+            crate::debug!("DOS memory: segment {seg:04x}h for the VESA calls, the {DOS_BUFFER:#x} byte buffer at {buffer:#x}");
         }
         _ => {
             crate::error!("no memory for the game's DOS buffer");
