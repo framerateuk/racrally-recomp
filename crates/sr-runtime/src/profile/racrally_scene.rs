@@ -13,7 +13,10 @@
 //! Cars: the game works out each car's matrices (body, shadow, wheels), then its drawing is passed over (`car_shadow`,
 //! `car_body`) and the same matrices place the car's model in the mesh.
 //!
-//! What the game still draws itself in the main view (rain and snow, dashboard) lies over the native view: during it the
+//! Rain and snow: the particles of the sections `41568` would draw, worked out as it does and over the whole width of a
+//! widescreen view (`fall`). The drops on the windscreen are a layer of their own under the dashboard (`drops`).
+//!
+//! What the game still draws itself in the main view (the dashboard) lies over the native view: during it the
 //! game's world textures and sprites are swapped for copies of one index (`KEY`), its backdrop for a fill of it
 //! (`backdrop`), and the native view shows wherever the index is left (`vga::Underlay`). The originals are back before the
 //! mirror and the instruments (`view_done`).
@@ -21,7 +24,8 @@
 //! `SR_RAC_NATIVE=0`: off. `SR_RAC_CPU=DIR,FRAME[,FRAME...]` (diagnostics, headless): at those drawn frames the game's
 //! picture (`gameN.ppm`), the scene drawn on the CPU with the same view (`cpuN.ppm`) and the two together
 //! (`mixN.ppm`); with `SR_RAC_NATIVE=fake` the game draws its own world, to compare. `SR_RAC_WEATHER`: `weather`.
-//! `SR_RAC_LIGHTS=0..3`: the player's headlights, 0 = both broken.
+//! `SR_RAC_LIGHTS=0..3`: the player's headlights, 0 = both broken. `SR_RAC_FALL=0..65536`: how much rain or snow falls. `SR_RAC_WIDE=N`: the mixed pictures as a widescreen
+//! display shows them, N pixels wider on each side.
 
 use std::sync::Mutex;
 
@@ -134,6 +138,36 @@ const CAR_TYPES: u32 = 0x100a5c;
 const CAR_PAGES: u32 = 0x8bd9c;
 const CAR_LIGHTS: [u32; 3] = [0x100632, 0x10064a, 0x100662];
 const CAR_PANELS: [u32; 2] = [0xff95a, 0xff972];
+/// Rain and snow of a section (`41568`, esi its record: +2 the section) and the end of it.
+const FALL: u32 = 0x41568;
+const FALL_RET: u32 = 0x41859;
+/// 1 rain, 2 snow; how much of it (of 10000h); its clock; per particle its height and chance; its drift by height.
+const FALL_KIND: u32 = 0xf43d0;
+const FALL_DENSITY: u32 = 0xf74ac;
+const FALL_CLOCK: u32 = 0xf44a4;
+const FALL_HEIGHTS: u32 = 0xf44a8;
+const FALL_CHANCES: u32 = 0xf48a8;
+const FALL_DRIFT: [u32; 2] = [0xf6ca8, 0xf70a8];
+/// The view's roll (0 = level) and the lean of the fall with it, by height.
+const ROLL: u32 = 0xe2588;
+const ROLL_LEAN: u32 = 0xe35bc;
+/// The sections in memory (128: their records, whose words at +4.. are their corners), the points.
+const SECTION_RECORDS: u32 = 0xc5c64;
+const POINTS: u32 = 0xb3c64;
+const POINT_BASE: u32 = 0x1011e0;
+/// The drops on the windscreen, a byte per pixel from row 52 on (0 none, 1..4 a row of `DROP_BLENDS`); the
+/// windscreen's rows.
+const DROPS: u32 = 0x8bd54;
+const DROP_BLENDS: u32 = 0xfed10;
+const DROPS_TOP: u32 = 52;
+const WINDSCREEN: [u32; 2] = [0xeddec, 0xeddf0];
+/// `40387`: the view (all of the picture in the car) goes white while the car is put back on the road.
+const WHITE_VIEW: u32 = 0x403b0;
+const WHITE_PICTURE: u32 = 0x403e4;
+const WHITE: u8 = 0x3b;
+/// The kind of race and the size of the view (0: whole).
+const RACE: u32 = 0x8be08;
+const VIEW_KIND: u32 = 0xedee0;
 const BACKDROP_ROWS: u32 = 380;
 const BACKDROP_ABOVE: f64 = 280.0;
 const ATLAS_W: u32 = 1024;
@@ -173,10 +207,15 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
     m.install_observer("rac native: a car's shadow", CAR_SHADOW, car_shadow)?;
     m.install_observer("rac native: a car's body and wheels", CAR_BODY, car_body)?;
     m.install_observer("rac native: main view drawn", VIEW_DONE, view_done)?;
+    m.install_observer("rac native: rain or snow over a section", FALL, fall_section)?;
+    m.install_observer("rac native: the view goes white", WHITE_VIEW, white)?;
+    m.install_observer("rac native: the picture goes white", WHITE_PICTURE, white)?;
     if std::env::var_os("SR_RAC_WEATHER").is_some() {
         m.install_observer("rac native: weather (SR_RAC_WEATHER)", WEATHER_SET, weather)?;
     }
     crate::vga::set_underlay(underlay);
+    crate::vga::set_sides(super::racrally_hud::split);
+    crate::view::set_hud_reach(super::hioctane_hud::REACH);
     Ok(())
 }
 
@@ -466,6 +505,8 @@ struct Built {
     cars: Vec<(u32, CarModel)>,
     car_table: u32,
     flat: u32,
+    /// The windscreen's drops: the material, its texture.
+    drops: (u32, u32),
     pal: [[u8; 3]; 256],
     keyed: Keyed,
 }
@@ -704,7 +745,12 @@ fn build(m: &Machine) -> Result<Built, String> {
         c.pages = std::array::from_fn(|k| page(px[k << 16..(k + 1) << 16].to_vec(), true));
         cars.push((kind, c));
     }
-    Ok(Built { sections, scene, mats, backdrop, sprites, sprite_mat, puffs, tables, cars, car_table, flat, pal, keyed })
+    // (last: over everything else)
+    scene.textures.push(TextureData { width: 640, height: 480, format: TexFormat::Rgba8, pixels: vec![0; 4 * 640 * 480], mipmaps: Mipmaps::None, key: None });
+    let texture = scene.textures.len() as u32 - 1;
+    let drops = (scene.materials.len() as u32, texture);
+    scene.materials.push(Material { wrap: [Wrap::Clamp; 2], ..Material::blended(Some(texture), Blend::ALPHA) });
+    Ok(Built { sections, scene, mats, backdrop, sprites, sprite_mat, puffs, tables, cars, car_table, flat, drops, pal, keyed })
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -736,6 +782,11 @@ impl Shade {
     /// (`3439b`: 1000000h less the depth, which is negative ahead, less the way aside.)
     /// The vertex colour's red (0..255 for the shading's range, `Combine::Ramp`) for a point of the view (z forward).
     fn red(&self, x: f64, z: f64) -> u8 {
+        (self.steps(x, z) / self.limit * 255.0).round() as u8
+    }
+
+    /// Its place in `SHADE_OF`.
+    fn steps(&self, x: f64, z: f64) -> f64 {
         let (side, ahead) = match self.cone {
             0 => (0.0, z),
             1 => (x.abs(), z),
@@ -746,8 +797,7 @@ impl Shade {
             }
         };
         // (below 256: beside the beam; above: along it)
-        let v = (256.0 + ahead - side).clamp(0.0, self.limit);
-        (v / self.limit * 255.0).round() as u8
+        (256.0 + ahead - side).clamp(0.0, self.limit)
     }
 }
 
@@ -789,6 +839,120 @@ struct FrameState {
     clear: u32,
     puffs: Vec<Puff>,
     cars: Vec<Car>,
+    fall: Vec<Flake>,
+    /// Drops on the windscreen: its top row and how many.
+    drops: Option<[u32; 2]>,
+}
+
+/// A drop of rain or a flake of snow: its place in the view (x right, y down, z forward), its colour and darkness; its
+/// size is by the depth of the row it is of.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Flake {
+    at: [f64; 3],
+    row: f64,
+    snow: bool,
+    colour: u8,
+    level: u8,
+}
+
+/// The game's tables of the rain and snow.
+struct Fall {
+    snow: bool,
+    density: u32,
+    clock: u32,
+    heights: Vec<u32>,
+    chances: Vec<u32>,
+    drift: [Vec<i32>; 2],
+    lean: Option<Vec<i32>>,
+}
+
+impl Fall {
+    fn read(m: &Machine) -> Fall {
+        let g = |a: u32| rd(m.img.link(a));
+        let list = |a: u32, n: u32| (0..n).map(|i| g(a + 4 * i)).collect::<Vec<_>>();
+        let signed = |a: u32, n: u32| (0..n).map(|i| g(a + 4 * i) as i32).collect::<Vec<_>>();
+        Fall {
+            snow: g(FALL_KIND) == 2,
+            density: g(FALL_DENSITY),
+            clock: g(FALL_CLOCK),
+            heights: list(FALL_HEIGHTS, 256),
+            chances: list(FALL_CHANCES, 256),
+            drift: FALL_DRIFT.map(|a| signed(a, 256)),
+            lean: (g(ROLL) != 0).then(|| signed(ROLL_LEAN, 1024)),
+        }
+    }
+
+    /// `41568`: over a section with these corners in the view (z forward): four rows of 64 places between its first two
+    /// corners and its last two, each with a particle if its chance is within the density, falling and drifting.
+    fn section(&self, number: u32, corners: &[[f64; 3]; 4], mut put: impl FnMut([f64; 3], f64)) {
+        if self.density == 0 || corners.iter().all(|c| c[2] <= NEAR) {
+            return;
+        }
+        let mut k = (self.chances[(number & 255) as usize] & 255) as usize;
+        let between = |a: &[f64; 3], b: &[f64; 3], t: f64| std::array::from_fn::<f64, 3, _>(|i| a[i] + (b[i] - a[i]) * t);
+        for row in 0..4 {
+            let t = row as f64 / 4.0;
+            let ends = [between(&corners[0], &corners[3], t), between(&corners[1], &corners[2], t)];
+            for column in 0..64 {
+                let i = k;
+                k = (k + 1) & 255;
+                if self.chances[i] & 0xffff >= self.density {
+                    continue;
+                }
+                let p = between(&ends[0], &ends[1], column as f64 / 64.0);
+                let height = self.heights[i].wrapping_sub(self.clock << if self.snow { 12 } else { 15 }) & 0x1fffff;
+                let lean = self.lean.as_ref().map_or(0.0, |l| l[(height >> 11) as usize] as f64 / 32.0);
+                let drift = self.drift.each_ref().map(|d| d[(height >> 13) as usize] as f64 / 65536.0);
+                // (its z is backward)
+                let at = [p[0] - lean + drift[0], p[1] - height as f64 / 65536.0, p[2] - drift[1]];
+                if at[2] > NEAR {
+                    put(at, p[2]);
+                }
+            }
+        }
+    }
+}
+
+/// The rain or snow of these sections, in the view of `fs`.
+fn read_fall(m: &Machine, fs: &FrameState, sections: &[u32]) -> Vec<Flake> {
+    let mut out = Vec::new();
+    if sections.is_empty() {
+        return out;
+    }
+    let g = |a: u32| rd(m.img.link(a));
+    let f = Fall::read(m);
+    let colour = if f.snow { 0x3b } else { 0x3c };
+    for &s in sections {
+        let record = g(SECTION_RECORDS + 4 * (s & 127));
+        if !mem::readable(record, 12) {
+            continue;
+        }
+        let corner = |k: u32| {
+            let p = g(POINTS + 4 * (rd16(record + 4 + 2 * k).wrapping_add(g(POINT_BASE)) & 0x3fff));
+            mem::readable(p, 12).then(|| {
+                let d: [f64; 3] = std::array::from_fn(|i| fx(rd(p + 4 * i as u32)) - fs.pos[i]);
+                fs.rot.map(|r| dot(&r, &d))
+            })
+        };
+        let (Some(a), Some(b), Some(c), Some(d)) = (corner(0), corner(1), corner(2), corner(3)) else { continue };
+        f.section(s, &[a, b, c, d], |at, row| {
+            let level = fs.shade.map_or(0, |s| rd8(m.img.link(SHADE_OF) + s.steps(at[0], at[2]) as u32).min(16) as u8);
+            out.push(Flake { at, row, snow: f.snow, colour, level });
+        });
+    }
+    out
+}
+
+/// The windscreen's drops as the display takes them: 640 pixels a row.
+fn read_drops(m: &Machine, pal: &[[u8; 3]; 256], [top, rows]: [u32; 2]) -> Option<Vec<u8>> {
+    let at = rd(m.img.link(DROPS)).checked_add(640 * top.checked_sub(DROPS_TOP)?)?;
+    if !mem::readable(at, 640 * rows) {
+        return None;
+    }
+    // (`41cbc`: how much of which grey; the last all of one colour)
+    let solid = pal[rd8(m.img.link(DROP_BLENDS) + 0x400) as usize];
+    let kinds = [[0; 4], [160, 160, 160, 16], [128, 128, 128, 64], [64, 64, 64, 128], [solid[0], solid[1], solid[2], 255]];
+    Some(unsafe { mem::slice(at, 640 * rows) }.iter().flat_map(|&d| kinds.get(d as usize).copied().unwrap_or([0; 4])).collect())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -847,6 +1011,8 @@ fn frame_state(m: &Machine, pal: &[[u8; 3]; 256]) -> FrameState {
         range,
         puffs: read_puffs(m, section, range),
         cars: Vec::new(),
+        fall: Vec::new(),
+        drops: None,
         shade: Shade::read(m),
         backdrop: plain.is_none().then(|| ((rd16(m.img.link(HEADING)) & 0x7fff) as f64 / 32.0, y0 + g(HORIZON) as i32 as f64, g(VIEW_SCALE) as f64 / 256.0)),
         clear: shown(pal[plain.unwrap_or(0)]),
@@ -967,6 +1133,55 @@ fn puffs(w: &mut Builder, b: &Built) {
     }
 }
 
+/// Rain and snow: the game's shapes, in its pixels: streaks of 2 to 16 rows leaning a little, dots of 1 to 4 pixels.
+fn fall(w: &mut Builder, b: &Built) {
+    let fs = w.fs;
+    for f in &fs.fall {
+        let size = f.at[2] / fs.focal;
+        // corners in pixels from the particle's own, right and down
+        let mut shape = |c: [[f64; 2]; 4]| {
+            let ids = c.map(|[x, y]| {
+                let v = [f.at[0] + x * size, f.at[1] + y * size, f.at[2]];
+                let d = std::array::from_fn(|k| fs.rot[0][k] * v[0] + fs.rot[1][k] * v[1] + fs.rot[2][k] * v[2]);
+                w.push(d, [(f.colour as f32 + 0.5) / 256.0, 0.5], 4 * f.level)
+            });
+            w.lists[b.flat as usize].extend([ids[0], ids[1], ids[2], ids[0], ids[2], ids[3]]);
+        };
+        let band = [80.0, 48.0, 24.0].iter().filter(|&&d| f.row <= d).count();
+        let block = |x: f64, y: f64, w: f64, h: f64| [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
+        if f.snow {
+            match band {
+                0 => shape(block(0.0, 0.0, 1.0, 1.0)),
+                1 => shape(block(0.0, 0.0, 2.0, 1.0)),
+                2 => shape(block(0.0, 0.0, 2.0, 2.0)),
+                _ => {
+                    shape(block(1.0, 0.0, 2.0, 1.0));
+                    shape(block(0.0, 1.0, 4.0, 2.0));
+                    shape(block(1.0, 3.0, 2.0, 1.0));
+                }
+            }
+        } else {
+            let rows = (2 << band) as f64;
+            let lean = -0.27 * rows;
+            shape([[0.0, 0.0], [1.0, 0.0], [1.0 + lean, rows], [lean, rows]]);
+        }
+    }
+}
+
+/// The drops on the windscreen, pixel for pixel on the picture, before everything.
+fn drops(w: &mut Builder, b: &Built) {
+    let fs = w.fs;
+    let Some([top, rows]) = fs.drops else { return };
+    let z = 1.5 * NEAR;
+    let ids = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].map(|(u, v)| {
+        let (sx, sy) = (640.0 * u, top as f64 + rows as f64 * v);
+        let (x, y) = ((sx - fs.centre[0]) / fs.focal * z, (sy - fs.centre[1]) / fs.focal * z);
+        let d = std::array::from_fn(|k| fs.rot[0][k] * x + fs.rot[1][k] * y + fs.rot[2][k] * z);
+        w.push(d, [u as f32, (rows as f64 * v / 480.0) as f32], 255)
+    });
+    w.lists[b.drops.0 as usize].extend([ids[0], ids[1], ids[2], ids[0], ids[2], ids[3]]);
+}
+
 /// A car: every part nearer by `CAR_PULL` along the line of sight and smaller by as much (the same picture, above the
 /// ground it stands in), the wheels' faces a little more, over the body's sides.
 fn car(w: &mut Builder, b: &Built, c: &Car) {
@@ -1042,7 +1257,9 @@ fn world_mesh(b: &Built, fs: &FrameState) -> FrameMesh {
         }
     }
     fs.cars.iter().for_each(|c| car(&mut w, b, c));
+    fall(&mut w, b);
     puffs(&mut w, b);
+    drops(&mut w, b);
     let mut mesh = Mesh { vertices: w.vertices, ..Default::default() };
     for (i, list) in w.lists.into_iter().enumerate().filter(|(_, l)| !l.is_empty()) {
         let at = mesh.indices.len() as u32;
@@ -1110,6 +1327,14 @@ struct Native {
     rows_sent: bool,
     /// The cars of the main view being drawn.
     cars: Vec<Car>,
+    /// Its sections with rain or snow.
+    fall: Vec<u32>,
+    /// It is all white (`WHITE_VIEW`).
+    white: bool,
+    /// Textures changed since the renderer last had them; the drops it has; the next page to look at (`car_page`).
+    updates: Vec<TextureUpdate>,
+    drops: Vec<u8>,
+    page: usize,
     frames: u64,
 }
 
@@ -1153,8 +1378,9 @@ impl Native {
             }
         }
         self.saved.clear();
-        for t in tables {
-            for (i, v) in unsafe { mem::slice_mut(t, SHADES_LEN) }.iter_mut().enumerate() {
+        let tables = tables.into_iter().map(|t| (t, SHADES_LEN)).chain([(m.img.link(DROP_BLENDS), 0x500)]);
+        for (t, len) in tables {
+            for (i, v) in unsafe { mem::slice_mut(t, len) }.iter_mut().enumerate() {
                 let new = if i & 0xff == KEY as usize { KEY } else if *v == KEY { b.keyed.instead } else { continue };
                 if new != *v {
                     self.saved.push((t + i as u32, *v));
@@ -1186,6 +1412,10 @@ fn backdrop(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
     static LIGHTS: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     if let Some(l) = LIGHTS.get_or_init(|| std::env::var("SR_RAC_LIGHTS").ok()?.parse().ok().filter(|&l| l <= 3)) {
         unsafe { mem::wr32(m.img.link(CARS) + (rd(m.img.link(PLAYER)) << 10) + 0x1c, *l) };
+    }
+    static DENSITY: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    if let Some(d) = DENSITY.get_or_init(|| std::env::var("SR_RAC_FALL").ok()?.parse().ok()) {
+        unsafe { mem::wr32(m.img.link(FALL_DENSITY), (*d).min(0x10000)) };
     }
     if rd(m.img.link(IN_MIRROR)) != 0 {
         return HookResult::Resume(tramp);
@@ -1219,6 +1449,7 @@ fn backdrop(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
             }
         }
         n.cars.clear();
+        n.fall.clear();
         if !fake() {
             n.swap(mm);
         }
@@ -1233,6 +1464,48 @@ fn backdrop(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
         unsafe { mem::slice_mut(buf + 640 * y, w) }.fill(KEY);
     }
     HookResult::Resume(m.img.link(BACKDROP_RET))
+}
+
+/// A section of the main view with rain or snow: drawn by the native view.
+fn fall_section(m: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
+    let section = rd16(f.esi + 2);
+    let skip = with_native(|n| {
+        if n.built.is_some() {
+            n.fall.push(section);
+        }
+        n.swapped
+    });
+    HookResult::Resume(if skip { m.img.link(FALL_RET) } else { tramp })
+}
+
+/// The main view's white (`mov eax, 3b3b3b3b`, 5 bytes) with the key instead: the native view is white, all of it.
+fn white(m: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
+    if fake() || rd(m.img.link(IN_MIRROR)) != 0 || !with_native(|n| n.built.is_some()) {
+        return HookResult::Resume(tramp);
+    }
+    with_native(|n| n.white = true);
+    f.eax = u32::from_ne_bytes([KEY; 4]);
+    // (in the car edi has just been set to the whole picture)
+    let at = if rd(m.img.link(CAMERA_KIND)) == 0 { WHITE_PICTURE } else { WHITE_VIEW };
+    HookResult::Resume(m.img.link(at + 5))
+}
+
+/// The cars' pictures get dirty and clean again (`41ae8`, `41b44`): one page a frame is looked at.
+fn car_page(m: &Machine, b: &mut Built, turn: usize) -> Option<TextureUpdate> {
+    let (kind, model) = b.cars.get(turn / 3 % b.cars.len().max(1))?;
+    let page = turn % 3;
+    let texture = b.scene.materials.get(model.pages[page] as usize)?.texture?;
+    let at = rd(m.img.link(CAR_PAGES + 4 * kind)) + ((page as u32) << 16);
+    if !mem::readable(at, 0x10000) {
+        return None;
+    }
+    let now = unsafe { mem::slice(at, 0x10000) };
+    let had = &mut b.scene.textures.get_mut(texture as usize)?.pixels;
+    if had.as_slice() == now {
+        return None;
+    }
+    had.copy_from_slice(now);
+    Some(TextureUpdate { texture, rect: None, pixels: now.to_vec() })
 }
 
 fn dark_quad(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
@@ -1267,11 +1540,40 @@ fn view_done(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
         let keyed = n.swapped;
         n.put_back();
         (n.last, n.fresh) = (None, false);
-        let Some(b) = n.built.as_ref().filter(|_| keyed || fake()) else { return };
+        let g = |a: u32| rd(mm.img.link(a));
+        super::racrally_hud::view((g(CAMERA_KIND) != 0 && g(VIEW_KIND) == 0).then(|| g(RACE)));
+        let white = std::mem::take(&mut n.white);
+        let Some(b) = n.built.as_mut().filter(|_| keyed || white || fake()) else { return };
         n.frames += 1;
+        n.page = n.page.wrapping_add(1);
+        if let Some(u) = car_page(mm, b, n.page) {
+            n.updates.retain(|o| o.texture != u.texture);
+            n.updates.push(u);
+        }
+        let b = &*b;
+        if white {
+            let mut fs = frame_state(mm, &b.pal);
+            (fs.range, fs.section, fs.backdrop, fs.clear) = (0, -1, None, shown(b.pal[WHITE as usize]));
+            fs.puffs.clear();
+            (n.last, n.fresh) = (Some(frame_data(b, &fs)), true);
+            return;
+        }
         let t = std::time::Instant::now();
         let mut fs = frame_state(mm, &b.pal);
         fs.cars = std::mem::take(&mut n.cars);
+        fs.fall = read_fall(mm, &fs, &n.fall);
+        if g(CAMERA_KIND) == 0 && g(FALL_KIND) != 0 {
+            let [top, bottom] = WINDSCREEN.map(g);
+            let rows = [top, bottom.saturating_sub(top).min(480)];
+            if let Some(px) = read_drops(mm, &b.pal, rows) {
+                fs.drops = Some(rows);
+                if px != n.drops {
+                    n.updates.retain(|o| o.texture != b.drops.1);
+                    n.updates.push(TextureUpdate { texture: b.drops.1, rect: Some([0, 0, 640, rows[1]]), pixels: px.clone() });
+                    n.drops = px;
+                }
+            }
+        }
         let mut rows = shade_rows(mm, fs.shade.as_ref());
         rows.extend(car_rows(mm));
         if rows != n.rows {
@@ -1312,8 +1614,10 @@ fn underlay(b: &mut dyn crate::glide::Backend, _size: (u32, u32), pixels: &mut [
         }
         n.uploaded = n.number;
         n.rows_sent = false;
+        n.drops.clear();
     }
     fd.texture_updates = if std::mem::replace(&mut n.rows_sent, true) { Vec::new() } else { table_updates(built, &n.rows) };
+    fd.texture_updates.append(&mut n.updates);
     // a fade: the DAC against the stage's palette
     let sum = |p: &mut dyn Iterator<Item = u8>| p.map(|v| v as u32).sum::<u32>();
     let full = sum(&mut built.pal.iter().flatten().map(|v| v >> 2)).max(1);
@@ -1345,20 +1649,36 @@ pub fn present() {
         return;
     }
     let (Some(b), Some(fd), Some((w, h, px))) = (n.built.as_mut(), n.last.as_ref(), crate::vga::picture()) else { return };
-    for u in table_updates(b, &n.rows) {
+    for u in table_updates(b, &n.rows).into_iter().chain(n.updates.drain(..)) {
         let t = &mut b.scene.textures[u.texture as usize];
-        let top = u.rect.map_or(0, |r| r[1] as usize);
-        for (r, row) in u.pixels.chunks_exact(4 * 64).enumerate() {
-            let o = 4 * (top + r) * t.width as usize;
-            t.pixels[o..o + 4 * 64].copy_from_slice(row);
+        let [_, top, wide, _] = u.rect.unwrap_or([0, 0, t.width, t.height]).map(|v| v as usize);
+        let texel = if matches!(t.format, TexFormat::Rgba8) { 4 } else { 1 };
+        for (r, row) in u.pixels.chunks_exact(texel * wide).enumerate() {
+            let o = texel * (top + r) * t.width as usize;
+            t.pixels[o..o + texel * wide].copy_from_slice(row);
         }
     }
-    let scene = super::hioctane_scene::cpu_render(&b.scene, &fd.meshes, &fd.views[0], w as usize, h as usize);
+    static WIDE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let wide = *WIDE.get_or_init(|| std::env::var("SR_RAC_WIDE").ok().and_then(|v| v.parse().ok()).unwrap_or(0).min(1000));
+    let mut view = fd.views[0].clone();
+    view.camera.proj.center[0] += wide as f32;
+    let across = w as usize + 2 * wide;
+    let all = super::hioctane_scene::cpu_render(&b.scene, &fd.meshes, &view, across, h as usize);
+    let scene: Vec<u32> = all.chunks_exact(across).flat_map(|r| &r[wide..wide + w as usize]).copied().collect();
     let dac = crate::vga::palette();
     let game: Vec<u32> = px.iter().map(|&i| shown(dac[i as usize].map(|v| v << 2))).collect();
-    let mix: Vec<u32> = px.iter().zip(&game).zip(&scene).map(|((&i, &g), &s)| if i == KEY { s } else { g }).collect();
+    // (as `vga::compose` and `Backend::lfb_write` place the pieces)
+    let (mut mix, mut sides) = (all, Vec::new());
+    let split = wide > 0 && super::racrally_hud::split(&px, KEY, &mut sides);
+    for moved in [false, true] {
+        for (k, &g) in game.iter().enumerate().filter(|&(k, _)| px[k] != KEY && (split && sides[k]) == moved) {
+            let (x, y) = (k % w as usize, k / w as usize);
+            let reach = if moved { wide.min(super::hioctane_hud::REACH as usize) } else { 0 };
+            mix[y * across + if x < w as usize / 2 { wide + x - reach } else { wide + x + reach }] = g;
+        }
+    }
     let _ = std::fs::create_dir_all(dir);
-    for (name, p) in [("game", &game), ("cpu", &scene), ("mix", &mix)] {
+    for (name, p, w) in [("game", &game, w), ("cpu", &scene, w), ("mix", &mix, across as u32)] {
         let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
         out.extend(p.iter().flat_map(|c| [(c >> 16) as u8, (c >> 8) as u8, *c as u8]));
         let _ = std::fs::write(dir.join(format!("{name}{number}.ppm")), out);
@@ -1453,5 +1773,46 @@ mod tests {
         assert_eq!(fog.red(0.0, 5000.0), 255);
         let night = Shade { cone: 1, ..fog };
         assert!(night.red(-50.0, 100.0) == night.red(50.0, 100.0) && night.red(50.0, 100.0) < night.red(0.0, 100.0));
+    }
+
+    /// `41568`: 4 x 64 places over the section, those within the density, falling by the clock and wrapping round.
+    #[test]
+    fn a_section_of_rain() {
+        let corners = [[-8.0, 2.0, 20.0], [8.0, 2.0, 20.0], [8.0, 2.0, 16.0], [-8.0, 2.0, 16.0]];
+        let mut f = Fall {
+            snow: false,
+            density: 100,
+            clock: 0,
+            heights: vec![4 << 16; 256],
+            chances: vec![0xffff; 256],
+            drift: [vec![0; 256], vec![0; 256]],
+            lean: None,
+        };
+        let run = |f: &Fall| {
+            let mut v = Vec::new();
+            f.section(0x205, &corners, |at, row| v.push((at, row)));
+            v
+        };
+        assert!(run(&f).is_empty());
+        // section 5 starts at particle 254: 255 is the second and 1 the fourth of the first row, 64 the third of the next
+        (f.chances[5], f.chances[255], f.chances[1], f.chances[64]) = (254, 0x1_0063, 99, 0);
+        let v = run(&f);
+        assert_eq!(v.len(), 3);
+        assert_eq!(v[0], ([-8.0 + 16.0 / 64.0, -2.0, 20.0], 20.0));
+        assert_eq!(v[1].0[0], -8.0 + 3.0 * 16.0 / 64.0);
+        assert_eq!(v[2], ([-7.5, -2.0, 19.0], 19.0));
+        // half a unit a step; below the ground it starts again at the top (32 units)
+        f.clock = 3;
+        assert_eq!(run(&f)[0].0[1], -0.5);
+        f.clock = 10;
+        assert_eq!(run(&f)[0].0[1], 2.0 - 31.0);
+        f.snow = true;
+        assert_eq!(run(&f)[0].0[1], 2.0 - (4.0 - 10.0 / 16.0));
+        f.density = 0;
+        assert!(run(&f).is_empty());
+        f.density = 100;
+        let mut behind = 0;
+        f.section(5, &corners.map(|c| [c[0], c[1], -c[2]]), |_, _| behind += 1);
+        assert_eq!(behind, 0);
     }
 }

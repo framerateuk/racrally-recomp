@@ -43,6 +43,10 @@ pub fn set_spread(on: bool) {
     SPREAD.store(on, Ordering::Relaxed);
 }
 
+pub(super) fn spread() -> bool {
+    SPREAD.load(Ordering::Relaxed)
+}
+
 /// The side a piece follows, by its call's return address (link addresses).
 fn side_of(caller: u32) -> u8 {
     match caller {
@@ -222,7 +226,7 @@ fn blended(m: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
 /// The race picture's pixels that follow the view's sides, marked in `out` (its left half's to the left, its right
 /// half's to the right); false: the picture stays whole.
 pub fn split(picture: &[u8], key: u8, out: &mut Vec<bool>) -> bool {
-    SPREAD.load(Ordering::Relaxed) && HUD.lock().unwrap().as_ref().is_some_and(|h| h.split(picture, key, out))
+    spread() && HUD.lock().unwrap().as_ref().is_some_and(|h| h.split(picture, key, out))
 }
 
 /// (`SR_HIO_NATIVE=skip` with `SR_HIO_CPU=DIR,FRAME,...`) the HUD alone, what follows a side in it, and its sprites.

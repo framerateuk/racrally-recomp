@@ -120,9 +120,9 @@ fn build_racrally(s: &Settings, crt: &sr_crt::SharedCrt) -> Menu {
                 _ => true,
             }),
             "Graphics" => {
-                // (the options of the picture's own renderer shared with Hi-Octane; not yet its draw distance, HUD and frame rate)
+                // (the options of the picture's own renderer shared with Hi-Octane; not yet its draw distance and frame rate)
                 t.rows = hioctane_graphics(s);
-                t.rows.retain(|r| !matches!(r, Row::Item { item, .. } if ["view_distance", "hud", "frame_rate", "fps_cap"].contains(&item.id.as_str())));
+                t.rows.retain(|r| !matches!(r, Row::Item { item, .. } if ["view_distance", "frame_rate", "fps_cap"].contains(&item.id.as_str())));
                 for row in &mut t.rows {
                     if matches!(row, Row::Item { item, .. } if item.id == "renderer") {
                         *row = top(choice(
@@ -131,6 +131,15 @@ fn build_racrally(s: &Settings, crt: &sr_crt::SharedCrt) -> Menu {
                             &["Original (software)", "Claude Renderer"],
                             s.native_renderer as usize,
                             "Original: the 1996 picture. Claude Renderer: cars and scenery at full resolution. Applies when a stage starts.",
+                        ));
+                    }
+                    if matches!(row, Row::Item { item, .. } if item.id == "hud") {
+                        *row = top(choice(
+                            "hud",
+                            "Instruments",
+                            &["Original (centred)", "Spread out"],
+                            s.hud_spread as usize,
+                            "Widescreen, Claude Renderer. Spread out: speed, times, mirror and rev counter at the sides of the screen.",
                         ));
                     }
                 }
@@ -695,6 +704,7 @@ mod tests {
         assert!(m.layout_problems().is_empty(), "{:#?}", m.layout_problems());
         assert!(matches!(m.item("auto_first_gear").map(|i| &i.value), Some(Value::Choice { index: 1, .. })));
         assert!(m.item("renderer").is_some() && m.item("filter").is_some() && m.item("render_scale").is_some() && m.item("view_distance").is_none());
+        assert!(matches!(m.item("hud").map(|i| &i.value), Some(Value::Choice { index: 1, .. })));
         assert!(m.item("mode").is_some() && m.item("steer_dead_zone").is_some() && m.item("autopilot").is_none() && m.item("music").is_some() && m.item("sfx").is_some());
         assert!(matches!(m.item("mixing").map(|i| &i.value), Some(Value::Choice { options, .. }) if options[0].contains("22 kHz")));
     }
