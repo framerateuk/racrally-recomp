@@ -219,11 +219,13 @@ pub(crate) struct Cstart {
 /// `install_hook_arg`'s argument for each: 0 Rally (and Screamer 2 through its address map),
 /// 1 Screamer's STARTL, 2 Screamer's STARTH (the same code, found by its bytes), 3 Hi-Octane's
 /// HIOCTANE.EXE (Revised Edition; Screamer STARTH's start-up instruction for instruction).
-pub(crate) const CSTART: [Cstart; 4] = [
+pub(crate) const CSTART: [Cstart; 5] = [
     Cstart { flags: 0x123a06, code_sel: 0xbf469, env: 0x123a09, psp: 0x1239e4, end: 0x178710, resume: 0xbf3b3 },
     Cstart { flags: 0x1042aa, code_sel: 0x3018d, env: 0x1042ad, psp: 0x104288, end: 0x127eb4, resume: 0x300d7 },
     Cstart { flags: 0x1042ae, code_sel: 0x303cd, env: 0x1042b1, psp: 0x10428c, end: 0x127eb8, resume: 0x30317 },
     Cstart { flags: 0xb7e96, code_sel: 0x65c88, env: 0xb7e99, psp: 0xb7e74, end: 0x16b904, resume: 0x65e35 },
+    // RAC Rally's RAL.EXE (another version of the start-up: the flags are bytes of their own)
+    Cstart { flags: 0x145ace, code_sel: 0x4e678, env: 0x145ad0, psp: 0x145aac, end: 0x5c815c, resume: 0x4e7dd },
 ];
 
 /// The start-up code's first bytes: `mov dx, 78h / mov ax, 0FF00h / int 21h`.

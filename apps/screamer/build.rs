@@ -22,7 +22,8 @@ fn main() {
     // SR_ICON (a file in assets/) picks another, as the Screamer 2 build's screamer2.ico
     println!("cargo:rerun-if-env-changed=SR_ICON");
     // SR_GAME=screamer2: the Screamer 2 build (main.rs SCREAMER2: no Rally first-run window, names);
-    // SR_GAME=hioctane: the Hi-Octane build (main.rs HIOCTANE_BUILD)
+    // SR_GAME=hioctane: the Hi-Octane build (main.rs HIOCTANE_BUILD);
+    // SR_GAME=racrally: the RAC Rally build (main.rs RACRALLY_BUILD)
     println!("cargo:rerun-if-env-changed=SR_GAME");
     let name = std::env::var("SR_ICON").unwrap_or_else(|_| "icon.ico".into());
     let ico = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets").join(name);

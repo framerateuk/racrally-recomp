@@ -68,6 +68,19 @@ pub const HIOCTANE_BUILD: bool = match option_env!("SR_GAME") {
     None => false,
 };
 
+/// The RAC Rally build (built with SR_GAME=racrally): Network Q RAC Rally Championship from `RALLYC\` beside the
+/// program (the installed game) with its CD image in `disc\` or beside the program.
+pub const RACRALLY_BUILD: bool = match option_env!("SR_GAME") {
+    Some(v) => matches!(v.as_bytes(), b"racrally"),
+    None => false,
+};
+
+/// What the RAC Rally build needs beside the program.
+const RACRALLY_NEEDS: &str = "RAC Rally Recomp runs from your own copy of Network Q RAC Rally Championship. Next to RACRallyRecomp.exe, put:\n\n\
+    - the installed game's folder, RALLYC (with RAL.EXE and FILES), and\n\
+    - its CD image (.cue and .bin), in a folder named disc.\n\n\
+    See the README for the details.";
+
 /// What the Hi-Octane build needs beside the program.
 const HIOCTANE_NEEDS: &str = "Hi-Octane Recomp runs from your own copy of the game. Next to HiOctaneRecomp.exe, put:\n\n\
     - your Hi-Octane CD as a CD image (.cue and .bin, or .iso), and\n\
@@ -163,7 +176,27 @@ fn parse_args() -> Result<Args, String> {
         a.exe = hioctane_exe(&exe_dir.join("HIOCTANE")).unwrap_or("HIOCTANE.EXE").into();
         a.folder = Some(exe_dir.join("HIOCTANE"));
     }
+    racrally_beside(&exe_dir, &mut a);
     Ok(a)
+}
+
+/// RAC Rally: the game in `RALLYC\` beside the program when none is named, and its CD image (`disc\`, beside the
+/// program or in the game's folder) when that is not named (the game checks for its CD drive and reads from it).
+fn racrally_beside(exe_dir: &Path, a: &mut Args) {
+    let beside = exe_dir.join("RALLYC");
+    if a.folder.is_none() && a.disc.is_none() && is_racrally(&beside) {
+        a.folder = Some(beside);
+    }
+    let Some(game) = a.folder.clone().filter(|g| is_racrally(g)) else { return };
+    a.exe = "RAL.EXE".into();
+    if a.disc.is_none() {
+        a.disc = [exe_dir.join("disc"), exe_dir.to_path_buf(), game].iter().find_map(|dir| {
+            let mut v: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok().map(|e| e.path())).collect();
+            v.retain(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("cue") || x.eq_ignore_ascii_case("iso")));
+            v.sort();
+            v.into_iter().next()
+        });
+    }
 }
 
 /// Screamer 2 next to the program, run when no game is named on the command line. Either an
@@ -279,6 +312,7 @@ fn screamer2_patch_from(path: &Path) -> Result<Vec<u8>, String> {
 fn game_title(exe: &str) -> &'static str {
     let name = exe.rsplit(['\\', '/']).next().unwrap_or(exe);
     if name.eq_ignore_ascii_case("HIOCTANE.EXE") { return "Hi-Octane"; }
+    if name.eq_ignore_ascii_case("RAL.EXE") { return "Network Q RAC Rally Championship"; }
     if name.len() >= 5 && name[..5].eq_ignore_ascii_case("START") { return "Screamer"; }
     if SCREAMER2 || (name.len() >= 2 && name[..2].eq_ignore_ascii_case("S2")) { "Screamer 2" } else { "Screamer Rally" }
 }
@@ -291,6 +325,9 @@ fn prepare_install(c_root: &Path, game: &Path, controller: bool) -> Result<sr_in
     std::fs::create_dir_all(&cfg_dir).map_err(|e| e.to_string())?;
     if is_hioctane(game) {
         return prepare_hioctane(c_root);
+    }
+    if is_racrally(game) {
+        return prepare_racrally(&sr, game, controller);
     }
     if is_screamer1(game) {
         return prepare_screamer1(&sr, game, controller);
@@ -328,6 +365,90 @@ fn prepare_install(c_root: &Path, game: &Path, controller: bool) -> Result<sr_in
     }
     std::fs::write(&setup, &s).map_err(|e| e.to_string())?;
     Ok(keys)
+}
+
+/// Network Q RAC Rally Championship installed in `game` (`RAL.EXE` with `FILES\COURSES\`).
+fn is_racrally(game: &Path) -> bool {
+    game.join("RAL.EXE").is_file() && game.join("FILES").join("COURSES").is_dir()
+}
+
+/// RAC Rally's settings file `VAR\RALLYC.CFG` ("R3CI", 16384 bytes; the game writes it on its way out), in `C:\SR`
+/// over the game's: byte 54h the controls (0 keyboard, 1 joystick) and 60h the joystick's calibration, for the
+/// virtual joystick's counts. The rest is the player's.
+fn prepare_racrally(sr: &Path, game: &Path, controller: bool) -> Result<sr_input::KeyboardKeys, String> {
+    let own = sr.join("VAR").join("RALLYC.CFG");
+    let read = std::fs::read(&own).or_else(|_| std::fs::read(game.join("VAR").join("RALLYC.CFG")));
+    let calibration = sr_runtime::profile::racrally::calibration();
+    match read {
+        Ok(mut cfg) if cfg.starts_with(b"R3CI") && cfg.len() > 0x60 + calibration.len() => {
+            cfg[0x54] = controller as u8;
+            cfg[0x60..0x60 + calibration.len()].copy_from_slice(&calibration);
+            std::fs::create_dir_all(sr.join("VAR")).map_err(|e| e.to_string())?;
+            std::fs::write(&own, &cfg).map_err(|e| format!("cannot write {}: {e}", own.display()))?;
+            log::write(Level::Info, format_args!("{}: {}", own.display(), if controller { "joystick (controller)" } else { "keyboard" }));
+        }
+        // the game starts with its own defaults then (the keyboard) and writes the file itself
+        _ => log::write(Level::Warn, format_args!("no VAR\\RALLYC.CFG of RAC Rally's: its default controls (keyboard) this time")),
+    }
+    Ok(sr_input::KeyboardKeys::default())
+}
+
+/// RAC Rally's controller, as its DOSBox package's map (`games/dos/Network Q RAC Rally Championship`): the analog
+/// joystick steers on the left stick, the triggers are its Y axis (right = accelerate, left = brake), RB / LB its
+/// buttons 1 / 2 (gear up / down).
+pub(crate) fn racrally_pad(player: &sr_input::PadSettings) -> sr_input::PadSettings {
+    use sr_input::{Source, Stick};
+    sr_input::PadSettings {
+        compensate_game_dead_zone: false,
+        steer: vec![Source::Axis(Stick::LX)],
+        accelerate: vec![Source::RightTrigger],
+        brake: vec![Source::LeftTrigger],
+        gear_up: vec![Source::Button(0x0200)],
+        gear_down: vec![Source::Button(0x0100)],
+        button3: Vec::new(),
+        camera: Vec::new(),
+        mirror: Vec::new(),
+        autopilot: Vec::new(),
+        ..player.clone()
+    }
+}
+
+/// RAC Rally's keys on the controller: A = Enter, B = P (pause) in a stage and Esc (back) in the menus (`HIO_B_KEY`),
+/// X = Y (the answer to "Retire (y/n)"), Y = C (camera), Menu = Esc, View = F12 (the settings), the D-pad = arrows.
+fn racrally_keys() -> Vec<(sr_input::Source, u8, bool)> {
+    use sr_input::Source;
+    vec![
+        (Source::Button(0x1000), 0x1c, false),
+        (Source::Button(0x2000), HIO_B_KEY, false),
+        (Source::Button(0x4000), 0x15, false),
+        (Source::Button(0x8000), 0x2e, false),
+        (Source::Button(0x0010), 0x01, false),
+        (Source::Button(0x0020), 0x58, false),
+        (Source::Button(0x0001), 0x48, true),
+        (Source::Button(0x0002), 0x50, true),
+        (Source::Button(0x0004), 0x4b, true),
+        (Source::Button(0x0008), 0x4d, true),
+    ]
+}
+
+/// The controller for the game in `game`: its own buttons over the player's dead zones and curves, or the player's.
+fn pad_for(game: &Path, player: &sr_input::PadSettings) -> sr_input::PadSettings {
+    if is_hioctane(game) {
+        hioctane_pad(player)
+    } else if is_racrally(game) {
+        racrally_pad(player)
+    } else {
+        player.clone()
+    }
+}
+
+/// The game's own keys on the controller (None: the menu buttons of the settings).
+fn game_keys_for(game: &Path) -> Option<Vec<(sr_input::Source, u8, bool)>> {
+    if is_hioctane(game) {
+        Some(hioctane_keys())
+    } else {
+        is_racrally(game).then(racrally_keys)
+    }
 }
 
 /// Hi-Octane (Bullfrog, 1995) in `game`: the CD's folders with the Revised Edition's files over them
@@ -635,7 +756,7 @@ fn main() -> ExitCode {
         }
     }
     // no game named: Screamer 2 beside the program, if it is there
-    if args.folder.is_none() && args.disc.is_none() && !HIOCTANE_BUILD {
+    if args.folder.is_none() && args.disc.is_none() && !HIOCTANE_BUILD && !RACRALLY_BUILD {
         let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
         screamer2_beside(&exe_dir, &mut args);
     }
@@ -665,6 +786,11 @@ fn main() -> ExitCode {
         log::write(Level::Error, format_args!("no Hi-Octane: no HIOCTANE folder (with MAPS, DATA\\TMAPS.DAT and the program) beside the program"));
         log::flush();
         firstrun::message(&format!("No Hi-Octane found.\n\n{HIOCTANE_NEEDS}"), true);
+        return ExitCode::FAILURE;
+    } else if RACRALLY_BUILD {
+        log::write(Level::Error, format_args!("no RAC Rally: no RALLYC folder (with RAL.EXE and FILES\\COURSES) beside the program"));
+        log::flush();
+        firstrun::message(&format!("No RAC Rally found.\n\n{RACRALLY_NEEDS}"), true);
         return ExitCode::FAILURE;
     } else if SCREAMER2 {
         log::write(Level::Error, format_args!("no Screamer 2 game: {}", args.s2_problem.as_deref().unwrap_or("nothing found beside the program")));
@@ -727,6 +853,7 @@ fn main() -> ExitCode {
         sr_runtime::pacing::set_game_hz(settings.game_speed);
     sr_runtime::profile::hioctane_scene::set_view_distance(settings.view_distance);
     sr_runtime::profile::hioctane_hud::set_spread(settings.hud_spread);
+    sr_runtime::profile::racrally::set_auto_first(settings.auto_first_gear);
         if let Some(script) = &args.keys {
             if let Err(e) = keyscript::spawn(script, sr_runtime::events::push_scancode) {
                 log::write(Level::Error, format_args!("--keys: {e}"));
@@ -735,14 +862,13 @@ fn main() -> ExitCode {
         }
         // a scripted controller (--pad): the input thread, its keys straight to the guest
         let _input = script.clone().map(|script| {
-            let hioctane = is_hioctane(&disc);
-            let pad = if hioctane { hioctane_pad(&settings.pad) } else { settings.pad.clone() };
+            let pad = pad_for(&disc, &settings.pad);
             sr_input::start(
                 sr_input::InputConfig {
                     pad: Arc::new(Mutex::new(pad)),
                     keyboard: Some(keys),
                     menu_keys: settings.menu_buttons,
-                    game_keys: hioctane.then(hioctane_keys),
+                    game_keys: game_keys_for(&disc),
                     script: Some(script),
                     rumble: false,
                 },
@@ -783,7 +909,8 @@ fn main() -> ExitCode {
     audio.set_original_mixing(settings.original_mixing);
     let hioctane = is_hioctane(&disc);
     menu::HIOCTANE.store(hioctane, std::sync::atomic::Ordering::Relaxed);
-    let pad = Arc::new(Mutex::new(if hioctane { hioctane_pad(&settings.pad) } else { settings.pad.clone() }));
+    menu::RACRALLY.store(is_racrally(&disc), std::sync::atomic::Ordering::Relaxed);
+    let pad = Arc::new(Mutex::new(pad_for(&disc, &settings.pad)));
     // CRT emulation: the shader library next to the program (crt-shaders.pak, generated from
     // ShaderGlass; without it the CRT tab says so) and the settings the renderer follows
     let crt_pack = match sr_crt::Pack::open(&sr_crt::pack::default_path()) {
@@ -886,7 +1013,13 @@ fn main() -> ExitCode {
             if sc & 0x7f == HIO_B_KEY {
                 static PRESSED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
                 let k = if sc & 0x80 == 0 {
-                    let k = if sr_runtime::profile::hioctane::in_race() { 0x2d } else { 0x01 };
+                    let k = if sr_runtime::profile::hioctane::in_race() {
+                        0x2d
+                    } else if sr_runtime::profile::racrally::in_stage() {
+                        0x19 // RAC Rally: pause
+                    } else {
+                        0x01
+                    };
                     PRESSED.store(k, std::sync::atomic::Ordering::Relaxed);
                     k
                 } else {
@@ -954,7 +1087,7 @@ fn main() -> ExitCode {
             pad: pad.clone(),
             keyboard: controller.then_some(keys),
             menu_keys: settings.menu_buttons,
-            game_keys: hioctane.then(hioctane_keys),
+            game_keys: game_keys_for(&disc),
             script,
             rumble: controller,
         },
@@ -973,6 +1106,7 @@ fn main() -> ExitCode {
     sr_runtime::pacing::set_game_hz(settings.game_speed);
     sr_runtime::profile::hioctane_scene::set_view_distance(settings.view_distance);
     sr_runtime::profile::hioctane_hud::set_spread(settings.hud_spread);
+    sr_runtime::profile::racrally::set_auto_first(settings.auto_first_gear);
     sr_runtime::visibility::set_mode(std::env::var("SR_VISIBILITY").ok().and_then(|v| v.parse().ok()).unwrap_or(settings.visibility));
     sr_runtime::conditions::set(std::env::var("SR_CONDITION").ok().and_then(|v| v.parse().ok()).unwrap_or(settings.conditions));
     sr_runtime::lod::set_forced(std::env::var("SR_DETAIL").map(|v| v != "0").unwrap_or(settings.max_detail));

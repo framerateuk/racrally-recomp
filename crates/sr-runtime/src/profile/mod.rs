@@ -10,6 +10,7 @@ pub mod hioctane_hud;
 pub mod hioctane_scene;
 mod hioctane_sprites;
 mod hioctane_survey;
+pub mod racrally;
 mod s2_3dfx;
 mod s2_soft;
 mod screamer;
@@ -83,6 +84,13 @@ pub static PROFILES: &[Profile] = &[
         name: "Hi-Octane, Revised Edition (HIOCTANE.EXE)",
         sha256: "caf73b8023b677b1f89103a907e8386c459ee4d83899ef8d1bec040066a1ce5c",
         install: hioctane::install,
+    },
+    Profile {
+        // Network Q RAC Rally Championship (Magnetic Fields / Europress, 1996), "Rally 3.0.33 (16.9.96)", as installed
+        // from its CD; software-drawn, Miles sound, CD music (games/windows/RAC Rally Championship Recomp)
+        name: "Network Q RAC Rally Championship 3.0.33 (RAL.EXE)",
+        sha256: "2766e5b37335266bea8e3ea1779049f65443cb19b1cd229936662a85d5253d5a",
+        install: racrally::install,
     },
 ];
 

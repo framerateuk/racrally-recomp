@@ -73,6 +73,8 @@ pub struct Settings {
     pub simulation_rate: u32,
     /// Hi-Octane: race steps per second (15..30; the game has no clock, its speed is its frame rate).
     pub game_speed: u32,
+    /// RAC Rally: with automatic gears the accelerator engages 1st from neutral.
+    pub auto_first_gear: bool,
     /// Hi-Octane: how far the Claude Renderer draws, percent of the game's own distance (100..300).
     pub view_distance: u32,
     /// Hi-Octane: the race HUD's outer pieces at the sides of a widescreen view (off: all in the middle).
@@ -121,6 +123,7 @@ impl Default for Settings {
             conditions: 0,
             simulation_rate: 33,
             game_speed: 22,
+            auto_first_gear: true,
             view_distance: 300,
             hud_spread: true,
             pad: PadSettings::default(),
@@ -129,7 +132,7 @@ impl Default for Settings {
             crt_recent: Vec::new(),
             crt_params: BTreeMap::new(),
         };
-        if crate::SCREAMER2 || crate::HIOCTANE_BUILD { screamer2_defaults(s) } else { s }
+        if crate::SCREAMER2 || crate::HIOCTANE_BUILD || crate::RACRALLY_BUILD { screamer2_defaults(s) } else { s }
     }
 }
 
@@ -369,6 +372,8 @@ impl Settings {
              ; Hi-Octane: race steps per second, 15 to 30 (the game has no clock: it ran as fast as the PC\n\
              ; allowed, so its speed is its frame rate; 22 = as it felt in 1995 (default), 30 = a fast PC)\n\
              game_speed = {}\n\
+             ; RAC Rally: with automatic gears, the accelerator engages 1st from neutral (off: press gear up, as in 1996)\n\
+             auto_first_gear = {}\n\
              \n\
              [controller]\n\
              ; inputs: LX LY RX RY (stick axes), LX+ LX- LY+ ... (half axes), LT RT (triggers),\n\
@@ -429,6 +434,7 @@ impl Settings {
             ["game", "day", "night", "fog", "no_fog"][self.conditions.min(sr_runtime::conditions::NO_FOG) as usize],
             self.simulation_rate,
             self.game_speed,
+            on_off(self.auto_first_gear),
             sources(&p.steer),
             sources(&p.accelerate),
             sources(&p.brake),
@@ -447,6 +453,8 @@ impl Settings {
         );
         if crate::HIOCTANE_BUILD {
             hioctane_header(&ini)
+        } else if crate::RACRALLY_BUILD {
+            racrally_header(&ini)
         } else if crate::SCREAMER2 {
             screamer2_header(&ini)
         } else {
@@ -564,6 +572,7 @@ impl Settings {
                 .map(|b| s.hud_spread = b)
                 .is_some(),
                 "gameplay.game_speed" => num(15.0, 30.0).map(|x| s.game_speed = x as u32).is_some(),
+                "gameplay.auto_first_gear" => flag().map(|b| s.auto_first_gear = b).is_some(),
                 "graphics.show_fps" => flag().map(|b| s.show_fps = b).is_some(),
                 "graphics.detail" => match v.to_ascii_lowercase().as_str() {
                     "maximum" | "max" | "high" => Some(true),
@@ -753,6 +762,15 @@ fn hioctane_header(ini: &str) -> String {
                 \n\
                 [game]\n\
                 ; not used: the game is HIOCTANE\\ beside the program (the CD's files and Bullfrog's revision)\n";
+    format!("{head}{}", &ini[at..])
+}
+
+fn racrally_header(ini: &str) -> String {
+    let Some(at) = ini.find("path = ") else { return ini.to_string() };
+    let head = "; RAC Rally settings. Edit while the game is not running.\n\
+                \n\
+                [game]\n\
+                ; not used: the game is RALLYC\\ (the installed game) and disc\\ (its CD image) beside the program\n";
     format!("{head}{}", &ini[at..])
 }
 

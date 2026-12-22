@@ -16,6 +16,8 @@ use crate::settings::{InputMode, Settings};
 
 /// The game is Hi-Octane (its own options shown).
 pub static HIOCTANE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// RAC Rally is run (its own controller buttons).
+pub static RACRALLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Everything a change may need to reach.
 pub struct Context {
@@ -86,7 +88,52 @@ fn pct(x: f32) -> i32 {
 }
 
 pub fn build(s: &Settings, crt: &sr_crt::SharedCrt) -> Menu {
+    if RACRALLY.load(Relaxed) {
+        return build_racrally(s, crt);
+    }
     build_for(s, crt, HIOCTANE.load(Relaxed))
+}
+
+/// The menu for RAC Rally: the common options that reach its (software) picture and its controls, and its own.
+fn build_racrally(s: &Settings, crt: &sr_crt::SharedCrt) -> Menu {
+    let mut m = build_for(s, crt, false);
+    let keep = [
+        "mode", "resolution", "aspect", "vsync", "show_fps", "input", "steer_dead_zone", "trigger_dead_zone", "steer_sensitivity", "steer_curve",
+        "pedal_curve",
+    ];
+    // (no sound yet)
+    m.tabs.retain(|t| t.title != "Audio");
+    for t in &mut m.tabs {
+        match t.title.as_str() {
+            "Display" | "Controls" => t.rows.retain(|r| match r {
+                Row::Group { .. } => false,
+                Row::Item { item, .. } => keep.contains(&item.id.as_str()),
+                _ => true,
+            }),
+            "Graphics" => {
+                t.rows = vec![
+                    section("Frame rate & VSync"),
+                    top(choice("vsync", "VSync", ON_OFF, s.vsync as usize, "Off: no waiting for the display (may tear on screens without variable refresh).")),
+                    top(choice("show_fps", "Show frame rate", ON_OFF, s.show_fps as usize, "Frames per second in the bottom-left corner.")),
+                ]
+            }
+            "Gameplay" => {
+                t.rows = vec![
+                    section("Driving"),
+                    top(choice(
+                        "auto_first_gear",
+                        "Automatic 1st gear",
+                        ON_OFF,
+                        s.auto_first_gear as usize,
+                        "Automatic gears: the accelerator engages 1st. Off: press gear up to leave neutral, as in 1996.",
+                    )),
+                ]
+            }
+            _ => {}
+        }
+    }
+    m.heading = "RAC RALLY SETTINGS".into();
+    m
 }
 
 /// Hi-Octane's Graphics tab: what its picture uses (its native renderer or its own software picture; none of
@@ -564,6 +611,10 @@ pub fn apply(ctx: &Context, menu: &mut Menu) {
                 s.hud_spread = index(menu, id) == 1;
                 sr_runtime::profile::hioctane_hud::set_spread(s.hud_spread);
             }
+            "auto_first_gear" => {
+                s.auto_first_gear = index(menu, id) == 1;
+                sr_runtime::profile::racrally::set_auto_first(s.auto_first_gear);
+            }
             "sim_rate" => {
                 s.simulation_rate = [33, 50, 25][index(menu, "sim_rate").min(2)];
                 sr_runtime::pacing::set_rate(s.simulation_rate);
@@ -584,7 +635,13 @@ pub fn apply(ctx: &Context, menu: &mut Menu) {
     }
     // (Hi-Octane: its own buttons over the player's dead zones and curves; else every change here put Rally's map
     // on the controller, the weapons and the view lost)
-    *ctx.pad.lock().unwrap() = if HIOCTANE.load(Relaxed) { crate::hioctane_pad(&s.pad) } else { s.pad.clone() };
+    *ctx.pad.lock().unwrap() = if HIOCTANE.load(Relaxed) {
+        crate::hioctane_pad(&s.pad)
+    } else if RACRALLY.load(Relaxed) {
+        crate::racrally_pad(&s.pad)
+    } else {
+        s.pad.clone()
+    };
     update_inactive(menu);
     menu.status = match std::fs::write(&ctx.path, s.to_ini()) {
         Ok(()) => crt_note.unwrap_or_else(|| note.unwrap_or("Saved").into()),
@@ -612,6 +669,14 @@ mod tests {
             let l = Layout::new(&m, w, h);
             assert_eq!((l.scale, l.scrolls), (scale, false), "{w} x {h}");
         }
+    }
+
+    #[test]
+    fn racrally_menu_fitting() {
+        let m = build_racrally(&Settings::default(), &sr_crt::CrtLive::new(Default::default(), None));
+        assert!(m.layout_problems().is_empty(), "{:#?}", m.layout_problems());
+        assert!(matches!(m.item("auto_first_gear").map(|i| &i.value), Some(Value::Choice { index: 1, .. })));
+        assert!(m.item("mode").is_some() && m.item("steer_dead_zone").is_some() && m.item("autopilot").is_none() && m.item("music").is_none());
     }
 
     #[test]

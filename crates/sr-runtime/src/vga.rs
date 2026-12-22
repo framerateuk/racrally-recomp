@@ -51,14 +51,23 @@ struct Shared {
     bank: u32,
     /// VESA: the whole frame; the current bank's part lives in the window.
     frame: Vec<u8>,
+    /// VESA: the first byte shown (int 10h 4F07h, the display start: page flipping).
+    start: u32,
     /// 6-bit DAC values.
     palette: [[u8; 3]; 256],
     /// Bumped on every mode set and bank switch (the presenter's change check).
     changes: u64,
 }
 
-static SHARED: Mutex<Shared> = Mutex::new(Shared { mode: Mode::Text, bank: 0, frame: Vec::new(), palette: [[0; 3]; 256], changes: 0 });
+static SHARED: Mutex<Shared> = Mutex::new(Shared { mode: Mode::Text, bank: 0, frame: Vec::new(), start: 0, palette: [[0; 3]; 256], changes: 0 });
 static ENABLED: AtomicBool = AtomicBool::new(false);
+/// Video memory offered, in 64 KB banks (0: one picture's worth, as the first games here need).
+static MEMORY_BANKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Offer `banks` x 64 KB of video memory in the VESA modes (a game that flips pages: RAC Rally).
+pub fn set_memory(banks: u32) {
+    MEMORY_BANKS.store(banks, Ordering::Relaxed);
+}
 
 /// Is video memory there (the launcher reserved it and `init` committed the window)?
 pub fn enabled() -> bool {
@@ -151,9 +160,11 @@ fn set_mode(mode: Mode, clear: bool) {
     crate::info!("VGA: mode {mode:?}");
     s.mode = mode;
     s.bank = 0;
+    s.start = 0;
     s.changes += 1;
     if let Mode::Vesa { w, h, .. } = mode {
-        s.frame.resize((w * h).next_multiple_of(WINDOW_SIZE) as usize, 0);
+        let size = (w * h).next_multiple_of(WINDOW_SIZE).max(MEMORY_BANKS.load(Ordering::Relaxed) * WINDOW_SIZE);
+        s.frame.resize(size as usize, 0);
         if clear {
             s.frame.fill(0);
         }
@@ -186,6 +197,30 @@ pub fn set_bank(bank: u32) -> bool {
         BANK_SWITCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     true
+}
+
+/// int 10h 4F07h BL=00h / 80h: the picture shown starts at pixel `x` of line `y`. False if it would not fit.
+pub fn set_display_start(x: u32, y: u32) -> bool {
+    let mut s = SHARED.lock().unwrap();
+    let Mode::Vesa { w, h, .. } = s.mode else { return false };
+    let start = y * w + x;
+    if (start + w * h) as usize > s.frame.len() {
+        return false;
+    }
+    if s.start != start {
+        s.start = start;
+        s.changes += 1;
+    }
+    true
+}
+
+/// The display start as (pixel, line).
+pub fn display_start() -> (u32, u32) {
+    let s = SHARED.lock().unwrap();
+    match s.mode {
+        Mode::Vesa { w, .. } => (s.start % w, s.start / w),
+        _ => (0, 0),
+    }
 }
 
 pub fn bank() -> u32 {
@@ -232,7 +267,8 @@ pub fn write_controller_info(host: u32, rm_seg: u16, rm_off: u16) {
         at += 2;
     }
     b[at..at + 2].copy_from_slice(&0xffffu16.to_le_bytes());
-    b[0x12..0x14].copy_from_slice(&((VESA_MODES.iter().map(|m| m.1 * m.2).max().unwrap_or(0).div_ceil(WINDOW_SIZE)) as u16).to_le_bytes()); // memory, 64 KB units
+    let one = VESA_MODES.iter().map(|m| m.1 * m.2).max().unwrap_or(0).div_ceil(WINDOW_SIZE);
+    b[0x12..0x14].copy_from_slice(&(one.max(MEMORY_BANKS.load(Ordering::Relaxed)) as u16).to_le_bytes()); // memory, 64 KB units
 }
 
 /// int 10h 4F01h: the ModeInfoBlock of a mode (256 bytes at `host`). False if not offered.
@@ -254,6 +290,7 @@ pub fn write_mode_info(host: u32, number: u16) -> bool {
     b[0x19] = 8; // bits per pixel
     b[0x1a] = 1; // banks (in the CGA sense)
     b[0x1b] = 4; // packed pixel
+    b[0x1d] = (MEMORY_BANKS.load(Ordering::Relaxed) * WINDOW_SIZE / (w * h)).saturating_sub(1) as u8; // more pages
     b[0x1e] = 1;
     true
 }
@@ -295,6 +332,13 @@ pub fn vesa(ax: u16, bx: &mut u16, cx: u16, dx: &mut u16, buf: Option<(u32, u16,
                 0x004f
             }
         }
+        0x4f07 => match *bx as u8 {
+            0x00 | 0x80 => {
+                if set_display_start(cx as u32, *dx as u32) { 0x004f } else { 0x014f }
+            }
+            // (get: the pixel goes back in CX, which this interface does not return; no game here asks)
+            _ => 0x014f,
+        },
         _ => {
             crate::debug!("VESA function {ax:04x}h not supported");
             0x0100
@@ -311,11 +355,13 @@ fn snapshot(s: &Shared, out: &mut Vec<u8>) -> Option<(u32, u32, [[u8; 3]; 256])>
     match s.mode {
         Mode::Mode13 => out.copy_from_slice(&window()[..n]),
         Mode::Vesa { .. } => {
-            out.copy_from_slice(&s.frame[..n]);
+            let start = s.start as usize;
+            out.copy_from_slice(&s.frame[start..start + n]);
+            // the current bank's part is in the window
             let at = (s.bank * WINDOW_SIZE) as usize;
-            if at < n {
-                let k = (n - at).min(WINDOW_SIZE as usize);
-                out[at..at + k].copy_from_slice(&window()[..k]);
+            let (from, to) = (at.max(start), (at + WINDOW_SIZE as usize).min(start + n));
+            if from < to {
+                out[from - start..to - start].copy_from_slice(&window()[from - at..to - at]);
             }
         }
         Mode::Text => return None,
@@ -482,14 +528,14 @@ pub fn frame_until(next: Option<std::time::Instant>) {
         let Some((w, h, pal)) = compose(p, !shown) else { break };
         let took = t0.elapsed().as_secs_f64();
         p.draw_avg = if p.draw_avg == 0.0 { took } else { p.draw_avg * 0.9 + took * 0.1 };
+        if !shown {
+            dump(p, w, h, &pal);
+        }
         let Some(b) = p.backend.as_mut() else { break };
         b.swap(if next.is_some() { 0 } else { 1 });
         last_swap = Instant::now();
         if next.is_some() {
             p.last_display = Some(at);
-        }
-        if !shown {
-            dump(p, w, h, &pal);
         }
         shown = true;
         // the game's step due by the next frame's refresh: the game goes on now

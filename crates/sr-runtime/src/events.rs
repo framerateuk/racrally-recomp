@@ -117,7 +117,8 @@ impl Scheduler {
             busy_retries: Arc::default(),
             stop: Arc::default(),
             irq1_handler: Arc::default(),
-            stack: (base, base + STACK),
+            // (a little room above: the diagnostics print the stack from where a handler was called)
+            stack: (base, base + STACK - 512),
         }
     }
 

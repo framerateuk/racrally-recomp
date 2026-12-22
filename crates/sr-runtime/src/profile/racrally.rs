@@ -1,0 +1,403 @@
+//! Network Q RAC Rally Championship (Magnetic Fields / Europress, 1996): `RAL.EXE`, "Rally 3.0.33 (16.9.96)",
+//! 1,376,927 bytes. A Watcom DOS/4GW program, mostly assembly, software-drawn (`crate::vga`: VESA 101h, banked, two
+//! pages flipped with 4F07h), Miles AIL sound and CD music. Stage 1: the picture, no sound
+//! (games/windows/RAC Rally Championship Recomp/PLAN.md has the survey):
+//! * the clock: a Miles timer at 50 Hz (`1f59f`: tick counters, the driving, the sound channels) and the films' at
+//!   200 Hz (`1a2fb`); the timer functions of Miles go to the scheduler. The pictures are drawn as fast as they are
+//!   shown, the driving counts ticks: no pacing of the game's own is needed;
+//! * waits: the game spins on its tick counters and its last-key byte. The small functions it does that through
+//!   (`WAITS`) deliver the ticks and keys that are due, so the spinning ends (`serve`);
+//! * the picture: shown at the page flip (`1c507`), at the retrace waits, and in a stage after the finished picture's
+//!   rectangles are copied to the screen (`36864`);
+//! * the joystick: the gameport's timing loop (`1ee21`) replaced by the controller's position;
+//! * DOS memory: the game takes 400 KB as a plain buffer, given as ordinary memory (`dos_block`).
+
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+use crate::Machine;
+use crate::cpu::HookFrame;
+use crate::hooks::HookResult;
+use crate::mem;
+
+/// `strt3fx::CSTART` row of this program.
+const CSTART: u32 = 4;
+/// The scheduler's base: the films' timer (5000 us); the game's 50 Hz divides it.
+const BASE_HZ: u32 = 200;
+
+/// The last picture shown was a stage's (the controller's B pauses there; in the menus it goes back).
+static IN_STAGE: AtomicBool = AtomicBool::new(false);
+
+pub fn in_stage() -> bool {
+    IN_STAGE.load(Relaxed)
+}
+
+/// Functions and loops the game waits in (at their first instruction): the tick counter's reader, the last key taken
+/// (three variants) and looked at, the films' waits for a loaded / shown frame, the wait for silent channels.
+const WAITS: &[(u32, &str)] = &[
+    (0x1ae4f, "ticks read"),
+    (0x1c0f2, "last key taken"),
+    (0x1c10e, "last key or joystick taken"),
+    (0x1c256, "last key or button taken"),
+    (0x1c0cb, "wait for a key"),
+    (0x1a1ad, "film: wait for a frame shown"),
+    (0x1a269, "film: wait for its end"),
+    (0x1f199, "wait for silence"),
+];
+
+pub fn install(m: &mut Machine) -> Result<(), String> {
+    m.core_only = true;
+    use super::strt3fx::{CSTART_BYTES, cstart_dos4g};
+    m.install_hook_arg("cstart: DOS/4GW environment setup", 0x4e70c, CSTART_BYTES, cstart_dos4g, CSTART)?;
+    if let Some(s) = m.sched.as_mut() {
+        s.base_hz = BASE_HZ as f64;
+    }
+    m.install_hook("DOS memory (400 KB buffer)", 0x1d0c0, &[0x66, 0xb8, 0x00, 0x01, 0x66, 0xbb, 0x00, 0x64], dos_block)?;
+
+    install_miles(m)?;
+    // The two timer callbacks end in `pop eax / mov [esp], eax / ret`: they take Miles' argument off the stack
+    // themselves. The scheduler calls them without one: a plain `ret`.
+    const TAIL: &[u8] = &[0x58, 0x89, 0x04, 0x24, 0xc3];
+    const RET: &[u8] = &[0xc3, 0x90, 0x90, 0x90, 0x90];
+    m.patch("tick function's return", 0x1f5fd, TAIL, RET)?;
+    m.patch("film timer's return", 0x1a3f1, TAIL, RET)?;
+
+    crate::vga::set_memory(16);
+    if let Err(e) = crate::vga::init(m) {
+        crate::warn!("{e}");
+    }
+    // the retrace: `push eax / push edx / mov edx, 3dah / in ...` (out of it, then into it), and its two halves
+    m.install_hook("VGA retrace wait", 0x1cd14, &[0x50, 0x52, 0xba, 0xda, 0x03, 0x00, 0x00, 0xec], retrace_wait)?;
+    m.install_hook("VGA retrace wait (start)", 0x1eaf3, &[0x66, 0xba, 0xda, 0x03, 0xeb, 0x00, 0xec, 0xa8, 0x08, 0x74], retrace_wait)?;
+    m.install_hook("VGA retrace wait (end)", 0x1eaff, &[0x66, 0xba, 0xda, 0x03, 0xeb, 0x00, 0xec, 0xa8, 0x08, 0x75], retrace_end)?;
+    // the palette, one port write at a time (a trap each): all at once
+    m.install_hook("palette set", 0x1cc71, &[0x60, 0xb9, 0x00, 0x01, 0x00, 0x00], palette_set)?;
+    let work = m.img.link(FADE_PALETTE).to_le_bytes();
+    let head: Vec<u8> = [0x8d, 0x3d].into_iter().chain(work).chain([0xb9, 0x00, 0x01, 0x00, 0x00]).collect();
+    m.install_hook("palette set (a stage's fades)", 0x1e917, &head, fade_palette)?;
+    m.install_observer("page flip", 0x1c51a, page_flip)?;
+    // `jmp 21067` after `call 36864`: the stage loop's end
+    m.install_hook("stage picture on the screen", 0x21321, &[0xe9, 0x41, 0xfd, 0xff, 0xff], stage_picture)?;
+    for &(at, name) in WAITS {
+        m.install_observer(name, at, wait)?;
+    }
+    m.install_observer("speed test", 0x279a7, speed_test)?;
+    m.install_observer("automatic gears: 1st from neutral", 0x2bdfe, auto_first)?;
+    m.install_hook("joystick: gameport timing", 0x1ee21, &[0x66, 0xba, 0x01, 0x02, 0x33, 0xc0, 0xee], gameport)?;
+
+    super::strt3fx::install_observers(m);
+    crate::segjit::SegJit::init(m, &[]);
+    Ok(())
+}
+
+/// The start-up's speed test (`27952`, three times a second long): how many times a second a full screen is cleared and
+/// copied at each of the three picture sizes; more than 64 at the largest gives full detail (`[76365]` = 0). It would
+/// wait for a clock that only moves where the game waits (and a modern PC has nothing to prove): 200, at once.
+fn speed_test(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
+    f.ebx = 200;
+    HookResult::Resume(m.img.link(0x279e2))
+}
+
+/// DPMI 0100h for 6400h paragraphs: the game uses them as a buffer at their linear address (`[80330]`: film frames,
+/// a stage's sounds), and only the first bytes as DOS memory (the VESA calls' block, by its segment `[8032e]`). A
+/// small DOS block for the second, ordinary memory for the first.
+fn dos_block(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
+    const SIZE: u32 = 0x64000;
+    match (m.lowmem.alloc(0x40), mem::alloc_guest(SIZE)) {
+        (Some((seg, _)), Some(buffer)) => {
+            let sel = m.selector_for_segment(seg);
+            unsafe {
+                mem::wr16(m.img.link(0x8032c), sel);
+                mem::wr16(m.img.link(0x8032e), seg);
+                mem::wr32(m.img.link(0x80330), buffer);
+            }
+            f.eflags &= !1;
+            crate::debug!("DOS memory: segment {seg:04x}h for the VESA calls, the {SIZE:#x} byte buffer at {buffer:#x}");
+        }
+        _ => {
+            crate::error!("no memory for the game's DOS buffer");
+            f.eflags |= 1;
+        }
+    }
+    HookResult::Return(0)
+}
+
+// ---------------------------------------------------------------------------------------
+// Miles AIL: the timers on the scheduler; no digital driver and no CD music yet.
+
+fn install_miles(m: &mut Machine) -> Result<(), String> {
+    /// The debug wrappers' prologues: `push ebx [/ push esi] / push edi / push ebp / sub esp, n`.
+    const LONG: &[u8] = &[0x53, 0x56, 0x57, 0x55, 0x81, 0xec];
+    const SHORT: &[u8] = &[0x53, 0x57, 0x55, 0x81, 0xec];
+    m.install_hook("AIL_register_timer", 0x4d500, LONG, timer_register)?;
+    m.install_hook("AIL_set_timer_period", 0x4d330, SHORT, timer_period)?;
+    m.install_hook("AIL_set_timer_frequency", 0x4d270, SHORT, timer_frequency)?;
+    m.install_hook("AIL_start_timer", 0x4d020, SHORT, timer_start)?;
+    m.install_hook("AIL_release_timer_handle", 0x4cdc0, SHORT, timer_release)?;
+    m.install_hook("AIL_startup", 0x46180, &[0x53, 0x56, 0x57, 0x55, 0x83, 0xec, 0x04], answer)?;
+    m.install_hook("AIL_shutdown", 0x4e0b0, &[0x53, 0x56, 0x57, 0x55, 0x83, 0x3d], answer)?;
+    // (name, address, prologue, answer): no driver installs (1), so no samples; no CD music (handle 0)
+    let silent: &[(&'static str, u32, &[u8], u32)] = &[
+        ("AIL_set_preference", 0x4dea0, LONG, 0),
+        ("AIL_install_DIG_INI", 0x4c980, LONG, 1),
+        ("AIL_allocate_sample_handle", 0x4c6c0, LONG, 0),
+        ("AIL_init_sample", 0x4c440, SHORT, 0),
+        ("AIL_set_sample_address", 0x4c250, SHORT, 0),
+        ("AIL_set_sample_type", 0x4c180, SHORT, 0),
+        ("AIL_start_sample", 0x4c0d0, SHORT, 0),
+        ("AIL_stop_sample", 0x4c020, SHORT, 0),
+        ("AIL_set_sample_playback_rate", 0x4be00, SHORT, 0),
+        ("AIL_set_sample_volume", 0x4bd40, SHORT, 0),
+        ("AIL_set_sample_pan", 0x4bc80, SHORT, 0),
+        ("AIL_set_sample_loop_count", 0x4bbc0, SHORT, 0),
+        ("AIL_set_sample_loop_block", 0x4baf0, SHORT, 0),
+        ("AIL_sample_status", 0x4b9f0, LONG, 2), // done
+        ("AIL_set_digital_master_volume", 0x4b530, SHORT, 0),
+        ("AIL_minimum_sample_buffer_size", 0x4b090, SHORT, 1024),
+        ("AIL_sample_buffer_ready", 0x4af90, LONG, u32::MAX), // none
+        ("AIL_load_sample_buffer", 0x4aea0, SHORT, 0),
+        ("AIL_redbook_open", 0x476f0, LONG, 0),
+        ("AIL_redbook_close", 0x47640, SHORT, 0),
+        ("AIL_redbook_track_info", 0x471f0, SHORT, 0),
+        ("AIL_redbook_play", 0x46dd0, SHORT, 0),
+        ("AIL_redbook_stop", 0x46cd0, LONG, 0),
+        ("AIL_redbook_pause", 0x46bd0, LONG, 0),
+        ("AIL_redbook_resume", 0x46ad0, LONG, 0),
+    ];
+    for &(name, at, prologue, value) in silent {
+        m.install_hook_arg(name, at, prologue, answer, value)?;
+    }
+    Ok(())
+}
+
+fn answer(_: &mut Machine, f: &mut HookFrame, value: u32) -> HookResult {
+    f.eax = value;
+    HookResult::Return(0)
+}
+
+/// `AIL_register_timer(callback)`: a handle, stopped (`internal` holds an event) until `AIL_start_timer`.
+fn timer_register(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
+    let callback = f.stack(1);
+    f.eax = m.sched.as_ref().map_or(u32::MAX, |s| s.register(50, callback, true));
+    crate::debug!("AIL_register_timer({}) = {}", m.where_(callback), f.eax);
+    HookResult::Return(0)
+}
+
+fn set_rate(m: &Machine, handle: u32, hz: u32) {
+    crate::debug!("timer {handle}: {hz} Hz");
+    if let Some(s) = m.sched.as_ref() {
+        s.alter_rate(handle, hz);
+    }
+}
+
+/// `AIL_set_timer_period(handle, microseconds)`
+fn timer_period(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
+    set_rate(m, f.stack(1), 1_000_000 / f.stack(2).max(1));
+    HookResult::Return(0)
+}
+
+/// `AIL_set_timer_frequency(handle, hz)`
+fn timer_frequency(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
+    set_rate(m, f.stack(1), f.stack(2));
+    HookResult::Return(0)
+}
+
+fn timer_start(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
+    let handle = f.stack(1);
+    if let Some(s) = m.sched.as_ref() {
+        for e in s.shared.lock().unwrap().events.iter_mut().filter(|e| e.handle == handle) {
+            e.internal = false;
+            e.countdown = e.divisor;
+        }
+    }
+    HookResult::Return(0)
+}
+
+fn timer_release(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
+    if let Some(s) = m.sched.as_ref() {
+        s.remove(f.stack(1));
+    }
+    HookResult::Return(0)
+}
+
+// ---------------------------------------------------------------------------------------
+// The clock's delivery and the picture.
+
+/// The ticks and keys due are given to the game now (cooperative timer), unless this already runs inside one of the
+/// game's timer callbacks. True: called from the game's own thread of work, not from a callback.
+fn deliver(m: &Machine) -> bool {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if BUSY.swap(true, Relaxed) {
+        return false;
+    }
+    if crate::time::cooperative_timer() {
+        if let Some(s) = m.sched.as_ref() {
+            s.cooperative_frame();
+        }
+    }
+    BUSY.store(false, Relaxed);
+    true
+}
+
+thread_local! {
+    /// When a picture was last shown.
+    static SHOWN: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    /// When the last wait point was passed.
+    static WAITED: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    /// The next 70 Hz retrace.
+    static RETRACE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+fn show(m: &Machine) {
+    crate::vga::frame();
+    SHOWN.with(|s| s.set(Some(Instant::now())));
+    crate::stop_point(m);
+}
+
+fn since_shown() -> Duration {
+    SHOWN.with(|s| s.get()).map_or(Duration::MAX, |t| t.elapsed())
+}
+
+/// A place the game waits in: time passes. A wait passed again at once sleeps a little; a screen that stands still is
+/// shown again now and then (the settings over it, its palette).
+fn wait(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
+    if deliver(m) {
+        if WAITED.with(|w| w.get()).is_some_and(|t| t.elapsed() < Duration::from_micros(300)) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if since_shown() > Duration::from_millis(33) {
+            show(m);
+        }
+        WAITED.with(|w| w.set(Some(Instant::now())));
+    }
+    HookResult::Resume(tramp)
+}
+
+/// The next retrace of a 70 Hz screen, with the picture as it is (unless a page flip has just shown it).
+fn retrace_wait(m: &mut Machine, _: &mut HookFrame, _: u32) -> HookResult {
+    let now = Instant::now();
+    let base = RETRACE.with(|r| r.get()).filter(|t| now.saturating_duration_since(*t) < Duration::from_millis(100)).unwrap_or(now);
+    let due = base + Duration::from_secs_f64(1.0 / 70.0);
+    RETRACE.with(|r| r.set(Some(due)));
+    std::thread::sleep(due.saturating_duration_since(now));
+    deliver(m);
+    if since_shown() > Duration::from_millis(10) {
+        show(m);
+    }
+    HookResult::Return(0)
+}
+
+/// The retrace's end follows its start at once.
+fn retrace_end(_: &mut Machine, _: &mut HookFrame, _: u32) -> HookResult {
+    HookResult::Return(0)
+}
+
+/// After the page flip's int 10h 4F07h.
+fn page_flip(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
+    IN_STAGE.store(false, Relaxed);
+    show(m);
+    deliver(m);
+    HookResult::Resume(tramp)
+}
+
+/// A stage's picture is on the screen; back to the loop's start.
+fn stage_picture(m: &mut Machine, _: &mut HookFrame, _: u32) -> HookResult {
+    IN_STAGE.store(true, Relaxed);
+    // without a display to wait for (headless, VSync off): not faster than 100 pictures a second
+    std::thread::sleep(Duration::from_millis(10).saturating_sub(since_shown()));
+    show(m);
+    deliver(m);
+    HookResult::Resume(m.img.link(0x21067))
+}
+
+/// The palette (`[70344]`: 768 values, the 6-bit colour in bits 10-15) to the DAC.
+fn palette_set(m: &mut Machine, _: &mut HookFrame, _: u32) -> HookResult {
+    let from = m.img.link(0x70344);
+    m.io_write(0x3c8, 1, 0);
+    for i in 0..0x300 {
+        m.io_write(0x3c9, 1, unsafe { mem::rd32(from + 4 * i) } >> 10 & 0xff);
+    }
+    HookResult::Return(0)
+}
+
+/// The stages' fades work on 256 entries of four words here (blue, green, red; 8-bit colour in the high byte).
+const FADE_PALETTE: u32 = 0x9adb0;
+
+fn fade_palette(m: &mut Machine, _: &mut HookFrame, _: u32) -> HookResult {
+    let from = m.img.link(FADE_PALETTE);
+    m.io_write(0x3c8, 1, 0);
+    for i in 0..0x100 {
+        for part in [5, 3, 1] {
+            m.io_write(0x3c9, 1, (unsafe { mem::rd8(from + 8 * i + part) } >> 2) as u32);
+        }
+    }
+    HookResult::Return(0)
+}
+
+/// The settings' "Automatic 1st gear" (Gameplay; read live).
+static AUTO_FIRST: AtomicBool = AtomicBool::new(true);
+
+pub fn set_auto_first(on: bool) {
+    AUTO_FIRST.store(on, Relaxed);
+}
+
+/// With automatic gears the game still wants a gear-up press to leave neutral (at every start): tested 22 Dec 2026: "I
+/// remember having to press a button to put the car into gear even when using auto. It was annoying!" Here the
+/// accelerator does it: in the gearbox (`2bbca`), before the player's request (`[106b04]`: 1 up, -1 down) is looked at,
+/// a gear-up is asked for when the player's own car (EDI) has automatic gears (`+254h`), is in neutral (`+0bch`), has
+/// its accelerator pressed (`[106af8]`) and no gear key is pressed. Manual gears, and reverse (gear down in neutral),
+/// as they were.
+fn auto_first(m: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
+    if !AUTO_FIRST.load(Relaxed) {
+        return HookResult::Resume(tramp);
+    }
+    let car = f.edi;
+    unsafe {
+        let global = |a: u32| mem::rd32(m.img.link(a));
+        let player = m.img.link(0x10293c).wrapping_add(global(0x123214) << 10);
+        let request = m.img.link(0x106b04);
+        if car == player && mem::rd32(car + 0x254) != 0 && mem::rd32(car + 0xbc) == 0 && global(0x106af8) as i32 > 0 && mem::rd32(request) == 0 {
+            mem::wr32(request, 1);
+        }
+    }
+    HookResult::Resume(tramp)
+}
+
+// ---------------------------------------------------------------------------------------
+// The joystick.
+
+/// The counts of an axis at rest and at its ends (`calibration` tells the game).
+const REST: i32 = 1124;
+const SPAN: i32 = 1024;
+
+/// The settings file's calibration (`VAR\RALLYC.CFG` 60h: FFh = calibrated, then six dwords: X left, right, centre,
+/// Y back, forward, centre) for the counts `gameport` gives.
+pub fn calibration() -> [u8; 25] {
+    let mut b = [0xff; 25];
+    let v = [REST - SPAN, REST + SPAN, REST, REST + SPAN, REST - SPAN, REST];
+    for (d, v) in b[1..].chunks_exact_mut(4).zip(v) {
+        d.copy_from_slice(&v.to_le_bytes());
+    }
+    b
+}
+
+/// The gameport's timing loop (up to EBX reads): the counts of X and Y to `[802c0]` / `[802c2]` (0: no joystick), the
+/// port's value (buttons active low in bits 4-7) to `[802bc]`. X = steering, Y = the triggers (forward = accelerate =
+/// a lower count).
+fn gameport(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
+    use crate::joystick::{FULL, GAMEPORT};
+    let count = |v: i32| (REST + v.clamp(-FULL, FULL)) as u16;
+    let (x, y, buttons) = if GAMEPORT.is_connected() {
+        (count(GAMEPORT.axis(0)), count(GAMEPORT.axis(3) - GAMEPORT.axis(1)), GAMEPORT.pressed())
+    } else {
+        (0, 0, 0)
+    };
+    let port = (!buttons & 0xf) << 4;
+    unsafe {
+        mem::wr16(m.img.link(0x802c0), x);
+        mem::wr16(m.img.link(0x802c2), y);
+        mem::wr16(m.img.link(0x802bc), port as u16);
+    }
+    f.eax = port;
+    HookResult::Return(0)
+}

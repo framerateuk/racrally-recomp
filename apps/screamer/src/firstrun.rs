@@ -31,6 +31,8 @@ pub fn message(text: &str, error: bool) {
     message_as(
         if crate::HIOCTANE_BUILD {
             "Hi-Octane Recomp"
+        } else if crate::RACRALLY_BUILD {
+            "RAC Rally Recomp"
         } else if crate::SCREAMER2 {
             "Screamer 2"
         } else {
