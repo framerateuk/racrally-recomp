@@ -49,6 +49,7 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
     m.core_only = true;
     // the 60 fps setting: the native view's frames between the driving's steps (`stage_picture`)
     crate::interp::set_enabled(m.options.interpolate);
+    crate::interp::set_fps_cap(m.options.fps_cap);
     use super::strt3fx::{CSTART_BYTES, cstart_dos4g};
     m.install_hook_arg("cstart: DOS/4GW environment setup", 0x4e70c, CSTART_BYTES, cstart_dos4g, CSTART)?;
     if let Some(s) = m.sched.as_mut() {

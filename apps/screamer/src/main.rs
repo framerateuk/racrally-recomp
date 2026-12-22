@@ -1238,6 +1238,7 @@ fn main() -> ExitCode {
             fps_cap: settings.fps_cap,
         },
     };
+    sr_runtime::interp::set_vsync(settings.vsync);
     let result = sr_runtime::boot(cfg);
     // the game ended by itself: the controller's motors stop with it
     sr_runtime::rumble::stop();

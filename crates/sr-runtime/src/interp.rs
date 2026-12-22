@@ -271,9 +271,29 @@ pub fn set_fps_cap(cap: u32) {
     FPS_CAP.store(cap, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The limit set (`native::menus` paces the menus' extra frames with it).
+static VSYNC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// VSync is on: the display paces the frames, the limit does not apply.
+pub fn set_vsync(on: bool) {
+    VSYNC.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The limit in force (0 = none). None with VSync on: waiting for the limit and then for the display misses refreshes
+/// (RAC Rally on the Steam Deck, 22 Dec 2026: a limit of 60 gave 57 to 59 frames a second in place of 60).
 pub fn fps_cap() -> u32 {
-    FPS_CAP.load(std::sync::atomic::Ordering::Relaxed)
+    limit(FPS_CAP.load(std::sync::atomic::Ordering::Relaxed), VSYNC.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn limit(cap: u32, vsync: bool) -> u32 {
+    if vsync { 0 } else { cap }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    #[test]
+    fn no_frame_limit_with_vsync() {
+        assert_eq!((super::limit(60, true), super::limit(60, false), super::limit(0, false)), (0, 60, 0));
+    }
 }
 
 /// The camera pointer: the main view's camera structure while it is drawn (and at the
@@ -606,7 +626,7 @@ pub fn fill(m: &mut Machine) {
         end_extra_frames(m);
         return;
     }
-    let cap = FPS_CAP.load(std::sync::atomic::Ordering::Relaxed);
+    let cap = fps_cap();
     let cap_period = (cap > 0).then(|| std::time::Duration::from_secs_f64(1.0 / cap as f64));
     if cap_period.is_none() {
         m.interp.next_frame = None;

@@ -498,10 +498,11 @@ fn update_inactive(menu: &mut Menu) {
     }
     // the limit paces interpolated frames only (`interp` and `native::menus` read it then)
     let interpolated = index(menu, "frame_rate") == 1;
+    let vsync = index(menu, "vsync") == 1;
     // in 4:3 the picture is pillarboxed: there is no width for the menus' scenes to fill
     let wide = sr_render::Aspect::from_index(index(menu, "aspect")) != sr_render::Aspect::Classic4x3;
     if let Some(i) = menu.item_mut("fps_cap") {
-        i.inactive = !interpolated;
+        i.inactive = !interpolated || vsync;
     }
     if let Some(i) = menu.item_mut("wide_menus") {
         i.inactive = !wide;
@@ -579,6 +580,7 @@ pub fn apply(ctx: &Context, menu: &mut Menu) {
             "vsync" => {
                 s.vsync = index(menu, "vsync") == 1;
                 ctx.live.vsync.store(s.vsync, Relaxed);
+                sr_runtime::interp::set_vsync(s.vsync);
             }
             "frame_rate" => {
                 s.interpolate = index(menu, "frame_rate") == 1;
@@ -763,8 +765,11 @@ mod tests {
         for a in [sr_render::Aspect::Auto, sr_render::Aspect::Wide16x9, sr_render::Aspect::Wide21x9, sr_render::Aspect::Wide32x9] {
             s.aspect = a;
             let m = build(&s, &crt);
-            assert!(!m.item("fps_cap").unwrap().inactive);
+            // (VSync on: the display is the limit)
+            assert!(m.item("fps_cap").unwrap().inactive);
             assert!(!m.item("wide_menus").unwrap().inactive);
         }
+        s.vsync = false;
+        assert!(!build(&s, &crt).item("fps_cap").unwrap().inactive);
     }
 }
