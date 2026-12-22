@@ -1361,7 +1361,7 @@ fn lookup_reads_the_shade_table_by_index_and_row() {
 fn ramp_finds_the_shade_table_row() {
     let h = Harness::new(64, 48);
     let tile = TextureData { width: 64, height: 64, format: TexFormat::Intensity8, pixels: vec![70; 64 * 64], mipmaps: Mipmaps::None, key: None };
-    // four layers: rows 0..32 colours that say where they are; the first's rows 32..40 the ramp: level 5 below 300, 9 from there
+    // four layers: rows 0..32 colours that say where they are; the first's rows 32..40 the ramp: level 5 below 300, 0 below 310, then 9
     let table = |k: u8| TextureData {
         width: 64,
         height: 64,
@@ -1370,7 +1370,14 @@ fn ramp_finds_the_shade_table_row() {
             .flat_map(|i| {
                 let (x, y) = (i % 64, i / 64);
                 if y >= 32 {
-                    [if (y - 32) * 64 + x < 300 { 5 } else { 9 }, 0, 0, 255]
+                    {
+                    let level = match (y - 32) * 64 + x {
+                        0..=299 => 5,
+                        300..=309 => 0,
+                        _ => 9,
+                    };
+                    [level, level, level, 255]
+                }
                 } else {
                     [k * 60, x as u8 * 4, y as u8 * 4, 255]
                 }
@@ -1381,16 +1388,17 @@ fn ramp_finds_the_shade_table_row() {
     };
     let scene = SceneData {
         textures: vec![table(0), table(1), table(2), table(3), tile],
-        materials: vec![Material { combine: Combine::Ramp { table: 0 }, ..Material::opaque(4) }],
+        // the key (black) is the tile's: the ramp's level 0 stays
+        materials: vec![Material { combine: Combine::Ramp { table: 0 }, ..Material::opaque(4) }, Material { combine: Combine::Ramp { table: 0 }, ..Material::chroma_key(4, 0) }],
         ..Default::default()
     };
     // red x 511 / 255: 149 = 298.6, 150 = 300.6
-    for (red, level) in [(0, 5), (149, 5), (150, 9), (255, 9)] {
-        let quad = square(0, 0.0, 0.0, 0.0, 4000.0, [red, 0, 0, 255]);
+    for (mat, red, level) in [0, 1].into_iter().flat_map(|m| [(0, 5), (149, 5), (150, 0), (152, 0), (155, 9), (255, 9)].map(|(r, l)| (m, r, l))) {
+        let quad = square(mat, 0.0, 0.0, 0.0, 4000.0, [red, 0, 0, 255]);
         let frame = FrameData { views: vec![view()], meshes: vec![FrameMesh { origin: [0.0, 0.0, 1000.0], mesh: quad.into(), kept: None, scenery: false }], ..Default::default() };
         h.clear([0.0; 4]);
         h.native(&scene, &frame, 0.0);
-        assert_eq!(h.color_at(&h.colors(), 20, 24), [60, 24, level * 4, 255], "red {red}");
+        assert_eq!(h.color_at(&h.colors(), 20, 24), [60, 24, level * 4, 255], "material {mat}, red {red}");
     }
 }
 

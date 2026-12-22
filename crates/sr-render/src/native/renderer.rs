@@ -517,6 +517,11 @@ impl TexturePacker {
     /// The frames of an animation, all in one array (shaped as the first frame): the array
     /// and each frame's layer.
     fn add_frames(&mut self, scene: &SceneData, frames: &[u32], key: Option<u32>) -> Option<(u16, Vec<u32>)> {
+        self.add_keyed_frames(scene, frames, |_| key)
+    }
+
+    /// [`Self::add_frames`] with each texture's own key.
+    fn add_keyed_frames(&mut self, scene: &SceneData, frames: &[u32], key: impl Fn(u32) -> Option<u32>) -> Option<(u16, Vec<u32>)> {
         let first = scene.textures.get(*frames.first()? as usize)?;
         if first.width == 0 || first.height == 0 {
             return None;
@@ -525,7 +530,7 @@ impl TexturePacker {
         let mut distinct: Vec<u32> = frames.to_vec();
         distinct.sort();
         distinct.dedup();
-        let existing: Vec<Option<(u16, u32)>> = distinct.iter().map(|&t| self.variants.get(&(t, Self::key_for(scene, t, key), shape.0, shape.1, shape.2)).copied()).collect();
+        let existing: Vec<Option<(u16, u32)>> = distinct.iter().map(|&t| self.variants.get(&(t, Self::key_for(scene, t, key(t)), shape.0, shape.1, shape.2)).copied()).collect();
         let mut used: Vec<u16> = existing.iter().flatten().map(|v| v.0).collect();
         used.sort();
         used.dedup();
@@ -541,7 +546,7 @@ impl TexturePacker {
         for (t, e) in distinct.iter().zip(&existing) {
             let layer = match e {
                 Some(v) if reuse => v.1,
-                _ => self.add_in(g, scene, *t, key).1,
+                _ => self.add_in(g, scene, *t, key(*t)).1,
             };
             layer_of.insert(*t, layer);
         }
@@ -880,14 +885,15 @@ impl NativeRenderer {
                 stats.animated += 1;
             }
         }
-        // shade-table materials: the texture and its table's four layers in one array
+        // shade-table materials: the texture and its table's four layers in one array (the colour key is the index
+        // texture's only: a table's black, or a ramp's level 0, is no hole)
         let mut mat_lookup: Vec<Option<[u32; 4]>> = vec![None; scene.materials.len()];
         for (i, m) in scene.materials.iter().enumerate() {
             let (Some(t), Combine::Lookup { table } | Combine::Ramp { table }) = (m.texture, m.combine) else { continue };
             if mat_tex[i].is_some() || (table as usize + 4) > scene.textures.len() {
                 continue;
             }
-            if let Some((g, layers)) = packer.add_frames(scene, &[t, table, table + 1, table + 2, table + 3], key_of(m)) {
+            if let Some((g, layers)) = packer.add_keyed_frames(scene, &[t, table, table + 1, table + 2, table + 3], |x| if x == t { key_of(m) } else { None }) {
                 for k in [t, table, table + 1, table + 2, table + 3] {
                     referenced[k as usize] = true;
                 }
