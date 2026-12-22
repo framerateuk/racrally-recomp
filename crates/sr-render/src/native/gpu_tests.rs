@@ -1196,6 +1196,18 @@ fn distance_shade_in_full_colour() {
             curve: (0..512).map(|i| (i as f32 - 330.0).abs() / 12.0).map(|l| l.min(16.0)).collect(),
             gain: [1.5, 24.0 / 256.0],
             far: [0.1, 0.2, 0.3],
+            // (the last kind of cone: the beams, askew, a little to the left)
+            beams: (cone == 3).then(|| Beams {
+                at: [-6.0, 2.0, 40.0],
+                ahead: [0.6, 0.0, 0.8],
+                aside: [0.8, 0.0, -0.6],
+                up: [0.0, -1.0, 0.0],
+                apart: 1.2,
+                lamps: [1.0, 0.5],
+                glow: 0.3,
+                tails: std::array::from_fn(|i| if i < 3 { [12.0 * i as f32 - 20.0, 2.0, 98.0, 0.4 * i as f32] } else { [0.0; 4] }),
+                back: [[0.6, 0.0, 0.8]; 8],
+            }),
         };
         for (mat, color) in [(0, DistanceShade::BY_PLACE), (1, DistanceShade::BY_PLACE), (0, DistanceShade::flat(5.3)), (1, DistanceShade::flat(12.9)), (0, DistanceShade::UNSHADED)] {
             let quad = square(mat, 0.0, 0.0, 0.0, 4000.0, color);
@@ -1211,7 +1223,7 @@ fn distance_shade_in_full_colour() {
             for (px, fixed) in [(5, false), (20, false), (44, true), (60, true)] {
                 let p = &v.camera.proj;
                 let x = ((px as f32 + 0.5) * 10.0 - p.center[0]) / p.scale[0] * 1000.0; // (640 across on 64)
-                let want = shade.shaded([200.0, 100.0, 40.0].map(|c| c / 255.0), fixed, [color[0], color[1], color[2]].map(|c| c as f32 / 255.0), x, 1000.0);
+                let want = shade.shaded([200.0, 100.0, 40.0].map(|c| c / 255.0), fixed, [color[0], color[1], color[2]].map(|c| c as f32 / 255.0), [x, (245.0 - p.center[1]) / p.scale[1] * 1000.0, 1000.0], [0.0, 0.0, 1.0]);
                 let got = h.color_at(&c, px, 24);
                 assert!((0..3).all(|k| (got[k] as f32 - want[k] * 255.0).abs() <= 1.6), "cone {cone}, material {mat}, {color:?}, x {px}: {got:?} for {:?}", want.map(|c| c * 255.0));
             }

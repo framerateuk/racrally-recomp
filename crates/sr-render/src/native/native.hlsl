@@ -44,6 +44,14 @@ cbuffer ShadeCb : register(b4)
     float4 shade_gain;      // xy: gain = x - y * level
     float4 shade_far;       // rgb
     float4 shade_curve[128];
+    // sr-scene Beams (view, the curve's units)
+    float4 beam_at;         // w: 1 = beams
+    float4 beam_ahead;      // w: each lamp's way from the middle
+    float4 beam_aside;      // w: the faint light with both broken
+    float4 beam_up;
+    float4 beam_lamps;      // xy: left, right
+    float4 beam_tails[8];   // the cars' rear lights: w: brightness
+    float4 beam_back[8];
 };
 
 struct Xform
@@ -163,7 +171,7 @@ struct PsIn
     // earlier step, there at the later one, -); t < 0: none
     nointerpolation uint slice0 : PREVSLICE;
     nointerpolation float4 dslv : DISSOLVE;
-    float  side  : TEXCOORD2;   // view x (V_SHADE)
+    float2 side  : TEXCOORD2;   // view x, y (V_SHADE)
     float2 cd    : SV_ClipDistance0;    // near, far
 };
 
@@ -240,7 +248,7 @@ PsIn vs_main(VsIn v)
     o.color = v.color;
     o.uv = v.uv;
     o.depth = z;
-    o.side = e.x;
+    o.side = e.xy;
     o.mat = v.mat;
     // animated textures: the frame from the instance's phase (or the clock) or the env phase;
     // a dissolve between two steps: the frames of both steps' phases
@@ -303,14 +311,58 @@ float4 shade_texel(int2 p, uint slice, uint row, uint4 tl, uint w, uint h)
     return float4(tex.Load(int4(idx & 63, row, s, 0)).rgb, ix.a);
 }
 
-// DistanceShade::shaded's gain (x) and whether anything is shaded (y).
-float2 shade_at(float4 color, float x, float z)
+// One lamp of Beams::gain: d the place from the middle between them, c that along the car (aside, up, ahead), n the normal.
+float lamp_at(float3 d, float3 c, float3 n, float side, float power)
 {
+    float x = c.x - side * beam_ahead.w;
+    float r = max(sqrt(c.z * c.z + x * x + c.y * c.y), 0.5);
+    float z = max(c.z, 0.05 * r);
+    float u = x / z - side * 0.06, v = c.y / z + 0.02;
+    float back = max(c.z + 12.0, 0.05 * r);
+    float a = (x / back - side * 0.2) / 1.2, b = c.y / back;
+    b /= b > 0.0 ? 1.2 : 0.5;
+    float spread = max(sqrt(c.z * c.z + 24.0 * max(c.z, 0.0) + x * x + c.y * c.y), 0.001);
+    float wide = exp(-a * a - b * b) * exp(-pow(spread / 85.0, 1.15)) * saturate((c.z + 9.0) / 10.0);
+    a = u / 0.15;
+    b = v / 0.12;
+    float middle = exp(-a * a - b * b) * exp(-r / 110.0);
+    float3 l = (d - beam_aside.xyz * (side * beam_ahead.w)) / r;
+    float facing = 0.8 + 0.4 * abs(dot(l, n));
+    return power * facing * (1.0 - 0.5 * exp(-r / 15.0)) * (0.95 * wide + 0.45 * middle * saturate(c.z / 2.0));
+}
+
+// Beams::gain
+float3 beams_at(float3 p, float3 n)
+{
+    float3 d = p - beam_at.xyz;
+    float3 c = float3(dot(d, beam_aside.xyz), dot(d, beam_up.xyz), dot(d, beam_ahead.xyz));
+    float light = lamp_at(d, c, n, -1.0, beam_lamps.x) + lamp_at(d, c, n, 1.0, beam_lamps.y);
+    float r = sqrt(dot(c, c));
+    float ahead = saturate(c.z / max(r, 0.5) * 0.5 + 0.5);
+    light += beam_aside.w * ahead * ahead * exp(-pow(max(r, 0.001) / 45.0, 1.5));
+    float night = 0.1 + 0.16 * exp(-r / 25.0);
+    float red = 0.0;
+    [unroll] for (int k = 0; k < 8; k++)
+    {
+        float3 e = p - beam_tails[k].xyz;
+        float q = max(sqrt(dot(e, e)), 0.3);
+        float3 l = e / q;
+        red += beam_tails[k].w * saturate(dot(l, beam_back[k].xyz) * 1.4) * (0.5 + 0.5 * abs(dot(l, n))) / (1.0 + q * q / 9.0);
+    }
+    return float3(night * 0.92 + light * 1.03 + red, night + light + red * 0.06, night * 1.15 + light * 0.93 + red * 0.03);
+}
+
+// DistanceShade::shaded's gain (rgb) and whether anything is shaded (w; 2: by the beams).
+float4 shade_at(float4 color, float3 p, float3 n)
+{
+    float x = p.x, z = p.z;
+    if (beam_at.w > 0.5 && color.g > 0.75)
+        return float4(beams_at(p / shade_place.y, n), 2.0);
     float level;
     if (color.g > 0.75)
     {
         if (shade_place.x > 2.5)
-            return float2(1.0, 0.0);
+            return float4(1.0, 1.0, 1.0, 0.0);
         x /= shade_place.y;
         z /= shade_place.y;
         float side = 0.0, ahead = z;
@@ -330,27 +382,38 @@ float2 shade_at(float4 color, float x, float z)
         level = lerp(shade_curve[k >> 2][k & 3], shade_curve[(k + 1) >> 2][(k + 1) & 3], v - below);
     }
     else if (color.g > 0.25)
-        return float2(1.0, 0.0);
+        return float4(1.0, 1.0, 1.0, 0.0);
     else
         level = (round(color.r * 255.0) * 256.0 + round(color.b * 255.0)) / 4095.0;
-    return float2(shade_gain.x - shade_gain.y * level, 1.0);
+    float gain = shade_gain.x - shade_gain.y * level;
+    return float4(gain, gain, gain, 1.0);
 }
 
 // An index texel's plain colour (the table's row 17) with that gain.
-float4 plain_texel(int2 p, uint slice, float2 g, uint4 tl, uint w, uint h)
+float4 plain_texel(int2 p, uint slice, float4 g, uint4 tl, uint w, uint h)
 {
     p = clamp(p, int2(0, 0), int2(w, h) - 1);
     float4 ix = tex.Load(int4(p, slice, 0));
     uint idx = (uint)round(ix.r * 255.0);
     uint s = idx < 64 ? tl.x : idx < 128 ? tl.y : idx < 192 ? tl.z : tl.w;
     float4 c = tex.Load(int4(idx & 63, 17, s, 0));
-    if (g.y > 0.5 && c.a > 0.5)
-        c.rgb = saturate(c.rgb * g.x + shade_far.rgb * (1.0 - g.x));
+    if (g.w > 0.5 && c.a > 0.5)
+    {
+        c.rgb = c.rgb * g.rgb + (g.w > 1.5 ? 0.0 : shade_far.rgb * (1.0 - g.rgb));
+        // (Beams::soften)
+        if (g.w > 1.5)
+            c.rgb = c.rgb > 0.75 ? 0.75 + 0.25 * (1.0 - exp((0.75 - c.rgb) / 0.25)) : c.rgb;
+        c.rgb = saturate(c.rgb);
+    }
     return float4(c.rgb, ix.a);
 }
 
 float4 ps_main(PsIn i) : SV_Target
 {
+    // the surface's normal in the view (V_SHADE)
+    float3 at = float3(i.side, i.depth);
+    float3 normal = cross(ddx(at), ddy(at));
+    normal = normal / max(sqrt(dot(normal, normal)), 1e-20);
     if (i.fade < 255 && !fade_draws(i.fade, uint2(i.pos.xy)))
         discard;
     Mat m = mats[i.mat];
@@ -388,7 +451,7 @@ float4 ps_main(PsIn i) : SV_Target
                 row = min((uint)round(tex.Load(int4(v & 63, 32 + (v >> 6), tl.x, 0)).r * 255.0), 31);
             }
             bool full = (misc.z & V_SHADE) != 0;
-            float2 g = full ? shade_at(i.color, i.side, i.depth) : float2(1.0, 0.0);
+            float4 g = full ? shade_at(i.color, at, normal) : float4(1.0, 1.0, 1.0, 0.0);
             bool lin = (misc.z & V_LINEAR) != 0 || ((misc.z & V_GAME_FILTER) != 0 && (m.flags & F_BILINEAR) != 0);
             float2 tc = i.uv * float2(w, h);
             float4 st;
@@ -409,7 +472,7 @@ float4 ps_main(PsIn i) : SV_Target
             else
                 st = full ? plain_texel(int2(floor(tc)), i.slice, g, tl, w, h) : shade_texel(int2(floor(tc)), i.slice, row, tl, w, h);
             // (a little noise, half a step of the display's 256: no bands in the darkest slopes)
-            if (g.y > 0.5)
+            if (g.w > 0.5)
                 st.rgb += (frac(52.9829189 * frac(dot(floor(i.pos.xy), float2(0.06711056, 0.00583715)))) - 0.5) / 255.0;
             c = float4(st.rgb, c.a * st.a);
         }

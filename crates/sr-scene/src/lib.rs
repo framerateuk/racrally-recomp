@@ -561,6 +561,78 @@ pub struct DistanceShade {
     pub gain: [f32; 2],
     /// Red, green, blue, 0..1.
     pub far: [f32; 3],
+    /// Headlights as beams, in place of the levels for the surfaces shaded by their place.
+    pub beams: Option<Beams>,
+}
+
+/// A car's two headlights: places and directions in the view (x right, y down, z forward), in the curve's units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Beams {
+    /// The middle between the lamps.
+    pub at: [f32; 3],
+    /// The car's directions (`up` all zero: not known, the beams' height does not count).
+    pub ahead: [f32; 3],
+    pub aside: [f32; 3],
+    pub up: [f32; 3],
+    /// How far each lamp is from the middle.
+    pub apart: f32,
+    /// How bright the left and the right lamp are (0..1).
+    pub lamps: [f32; 2],
+    /// The faint light there is with both lamps broken (0..1).
+    pub glow: f32,
+    /// The cars' rear lights: place, brightness (0: none).
+    pub tails: [[f32; 4]; 8],
+    /// The way each of them shines.
+    pub back: [[f32; 3]; 8],
+}
+
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+impl Beams {
+    /// How bright a surface is at `p` whose normal is `n` (either way round, length 1): red, green, blue. The same as
+    /// `beams_at` in native.hlsl. The reach is the game's own at night (`f7904`), the middle of the beam a little further.
+    pub fn gain(&self, p: [f32; 3], n: [f32; 3]) -> [f32; 3] {
+        let d = std::array::from_fn(|k| p[k] - self.at[k]);
+        let (ahead, aside, up) = (dot3(d, self.ahead), dot3(d, self.aside), dot3(d, self.up));
+        let mut light = 0.0;
+        for (side, power) in [(-1.0, self.lamps[0]), (1.0, self.lamps[1])] {
+            let x = aside - side * self.apart;
+            let r = (ahead * ahead + x * x + up * up).sqrt().max(0.5);
+            let z = ahead.max(0.05 * r);
+            // (each turned out a little; the middle a little down)
+            let (u, v) = (x / z - side * 0.06, up / z + 0.02);
+            // the spread starts behind the lamps, as the game's cone does (at the view following the car): the verges
+            // beside the car are not black
+            let back = (ahead + 12.0).max(0.05 * r);
+            let (a, b) = (x / back - side * 0.2, up / back);
+            let spread = (ahead * ahead + 24.0 * ahead.max(0.0) + x * x + up * up).sqrt();
+            let wide = (-(a / 1.2).powi(2) - (b / if b > 0.0 { 1.2 } else { 0.5 }).powi(2)).exp() * (-(spread / 85.0).powf(1.15)).exp() * ((ahead + 9.0) / 10.0).clamp(0.0, 1.0);
+            let middle = (-(u / 0.15).powi(2) - (v / 0.12).powi(2)).exp() * (-r / 110.0).exp();
+            let l: [f32; 3] = std::array::from_fn(|k| (d[k] - self.aside[k] * side * self.apart) / r);
+            let facing = 0.8 + 0.4 * dot3(l, n).abs();
+            // (less right before the lamps: else the road at the bonnet is as by day)
+            let near = 1.0 - 0.5 * (-r / 15.0).exp();
+            light += power * facing * near * (0.95 * wide + 0.45 * middle * (ahead / 2.0).clamp(0.0, 1.0));
+        }
+        let r = (ahead * ahead + aside * aside + up * up).sqrt();
+        let ahead01 = (ahead / r.max(0.5) * 0.5 + 0.5).clamp(0.0, 1.0);
+        light += self.glow * ahead01 * ahead01 * (-(r / 45.0).powf(1.5)).exp();
+        let night = 0.1 + 0.16 * (-r / 25.0).exp();
+        let red: f32 = self.tails.iter().zip(&self.back).filter(|(t, _)| t[3] > 0.0).map(|(t, b)| {
+            let d: [f32; 3] = std::array::from_fn(|k| p[k] - t[k]);
+            let r = dot3(d, d).sqrt().max(0.3);
+            let l = d.map(|v| v / r);
+            t[3] * (dot3(l, *b) * 1.4).clamp(0.0, 1.0) * (0.5 + 0.5 * dot3(l, n).abs()) / (1.0 + r * r / 9.0)
+        }).sum();
+        [night * 0.92 + light * 1.03 + red, night + light + red * 0.06, night * 1.15 + light * 0.93 + red * 0.03]
+    }
+
+    /// Bright colours level off below white.
+    pub fn soften(c: f32) -> f32 {
+        if c > 0.75 { 0.75 + 0.25 * (1.0 - (-(c - 0.75) / 0.25).exp()) } else { c }
+    }
 }
 
 impl DistanceShade {
@@ -598,8 +670,14 @@ impl DistanceShade {
     pub const BY_PLACE: [u8; 4] = [255, 255, 255, 255];
     pub const UNSHADED: [u8; 4] = [0, 128, 0, 255];
 
-    /// The colour (0..1) at a pixel: `color` the vertex colour there (0..1), x and z its place in the view (scene units).
-    pub fn shaded(&self, plain: [f32; 3], fixed: bool, color: [f32; 3], x: f32, z: f32) -> [f32; 3] {
+    /// The colour (0..1) at a pixel: `color` the vertex colour there (0..1), `p` its place in the view (scene units), `n`
+    /// its surface's normal there.
+    pub fn shaded(&self, plain: [f32; 3], fixed: bool, color: [f32; 3], p: [f32; 3], n: [f32; 3]) -> [f32; 3] {
+        let [x, _, z] = p;
+        if let (Some(b), true, false) = (&self.beams, color[1] > 0.75, fixed) {
+            let g = b.gain(p.map(|v| v / self.scale), n);
+            return std::array::from_fn(|k| Beams::soften(plain[k] * g[k]));
+        }
         let level = if color[1] > 0.75 {
             if self.cone == 3 { return plain }
             self.level_at(x / self.scale, z / self.scale)

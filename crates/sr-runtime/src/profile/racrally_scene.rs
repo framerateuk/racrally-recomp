@@ -33,7 +33,7 @@ use crate::Machine;
 use crate::cpu::HookFrame;
 use crate::hooks::HookResult;
 use crate::mem;
-use crate::native::scene::{Blend, Camera, Combine, DistanceShade, FrameData, FrameMesh, Material, Mesh, MeshRange, Mipmaps, Projection, SceneData, TexFormat, TextureData, TextureUpdate, Vertex, View, Wrap};
+use crate::native::scene::{Blend, Beams, Camera, Combine, DistanceShade, FrameData, FrameMesh, Material, Mesh, MeshRange, Mipmaps, Projection, SceneData, TexFormat, TextureData, TextureUpdate, Vertex, View, Wrap};
 
 // link addresses
 /// The blocks in the work file: offset, length.
@@ -822,10 +822,64 @@ impl Shade {
 }
 
 /// F12 > Graphics > "Night lighting": in full colour, without steps (else the game's 17 levels in 256 colours).
-static SMOOTH_LIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// 0: the game's; 1: smooth; 2: smooth, and at night the headlights as two beams (`beams`).
+static LIGHTING: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
 
-pub fn set_smooth_light(on: bool) {
-    SMOOTH_LIGHT.store(on, std::sync::atomic::Ordering::Relaxed);
+pub fn set_lighting(kind: u8) {
+    LIGHTING.store(kind, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// From the lamps to the front wheels' middle: ahead, up; and each lamp from the middle (units, about 0.53 m).
+const LAMPS: [f64; 3] = [1.4, 0.5, 1.2];
+
+/// From the rear wheels' middle to the rear lights: back, up. And which way the models' z is.
+const TAILS: [f64; 2] = [1.5, 0.7];
+const MODEL_BACK: f64 = 1.0;
+
+/// The player's headlights as two beams in the view of `fs`. The game knows four strengths (car record +1Ch), at their
+/// brightest 1.5, 1.1, 0.75 and 0.5: both lamps, one of them half gone, one lamp, none (a faint light is left).
+fn beams(fs: &FrameState) -> Option<Beams> {
+    let s = fs.shade.filter(|s| s.cone > 0 && !fs.fog)?;
+    let (lamps, glow) = match fs.lamps {
+        0 => ([0.0, 0.0], 0.4),
+        1 => ([0.0, 1.0], 0.0),
+        2 => ([0.5, 1.0], 0.0),
+        _ => ([1.0, 1.0], 0.0),
+    };
+    let to_view = |d: &[f64; 3]| -> [f64; 3] { std::array::from_fn(|k| dot(&fs.rot[k], d)) };
+    let unit = |v: [f64; 3]| -> [f64; 3] { let l = dot(&v, &v).sqrt().max(1e-9); v.map(|c| c / l) };
+    // where the game has them ahead (`Shade::steps`), in the view's plane
+    let level = if s.cone == 1 { [0.0, 0.0, 1.0] } else { [s.lights[2], 0.0, s.lights[3]] };
+    let (at, ahead, aside, up) = match fs.cars.iter().find(|c| c.own) {
+        // on the car as it stands and leans: the front wheels, the body's directions
+        Some(c) => {
+            let rows = [0, 1, 2].map(|i| unit(to_view(&c.parts[0][i])));
+            let ahead = if dot(&rows[2], &level) >= 0.0 { rows[2] } else { rows[2].map(|v| -v) };
+            // (the view's y is down)
+            let up = if rows[1][1] <= 0.0 { rows[1] } else { rows[1].map(|v| -v) };
+            let aside = [ahead[1] * up[2] - ahead[2] * up[1], ahead[2] * up[0] - ahead[0] * up[2], ahead[0] * up[1] - ahead[1] * up[0]];
+            let mut wheels = [2, 3, 4, 5].map(|k| to_view(&c.parts[k][3]));
+            wheels.sort_by(|a, b| dot(b, &ahead).total_cmp(&dot(a, &ahead)));
+            let at = std::array::from_fn(|k| (wheels[0][k] + wheels[1][k]) / 2.0 + ahead[k] * LAMPS[0] + up[k] * LAMPS[1]);
+            (at, ahead, aside, up)
+        }
+        // from inside the car: the view's own directions, under and before the eye
+        None if s.cone == 1 => ([0.0, 0.8, 1.5], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, -1.0, 0.0]),
+        // out of sight: the game's place and direction, no height
+        None => ([s.lights[0], 0.0, -s.lights[1]], level, [level[2], 0.0, -level[0]], [0.0; 3]),
+    };
+    let f = |v: [f64; 3]| v.map(|c| c as f32);
+    let (mut tails, mut back) = ([[0.0; 4]; 8], [[0.0; 3]; 8]);
+    for ((c, t), b) in fs.cars.iter().filter(|c| c.lights[0] || c.lights[1]).zip(&mut tails).zip(&mut back) {
+        let z = unit(to_view(&c.parts[0][2])).map(|v| v * MODEL_BACK);
+        let mut wheels = [2, 3, 4, 5].map(|k| to_view(&c.parts[k][3]));
+        wheels.sort_by(|a, b| dot(b, &z).total_cmp(&dot(a, &z)));
+        let up = if c.parts[0][1][1] <= 0.0 { unit(to_view(&c.parts[0][1])) } else { unit(to_view(&c.parts[0][1])).map(|v| -v) };
+        let at = f(std::array::from_fn(|k| (wheels[0][k] + wheels[1][k]) / 2.0 + z[k] * TAILS[0] + up[k] * TAILS[1]));
+        *t = [at[0], at[1], at[2], if c.lights[0] { 1.8 } else { 0.7 }];
+        *b = f(z);
+    }
+    Some(Beams { at: f(at), ahead: f(ahead), aside: f(aside), up: f(up), apart: LAMPS[2] as f32, lamps, glow, tails, back })
 }
 
 /// The game's levels by distance (`SHADE_OF`, whole numbers) as a line without steps through the middle of each, a
@@ -876,7 +930,7 @@ fn curve(levels: &[u8]) -> Vec<f32> {
 /// at level 0, all of it at 16.
 fn full_shade(fs: &FrameState) -> DistanceShade {
     let (gain, far) = if fs.fog { ([224.0 / 256.0, 14.0 / 256.0], [168.0 / 255.0; 3]) } else { ([1.5, 24.0 / 256.0], [0.0; 3]) };
-    let base = DistanceShade { cone: 3, lights: [0.0, 0.0, 0.0, 1.0], scale: SCALE as f32, round: 0.0, limit: 1.0, curve: vec![0.0; 512], gain, far };
+    let base = DistanceShade { cone: 3, lights: [0.0, 0.0, 0.0, 1.0], scale: SCALE as f32, round: 0.0, limit: 1.0, curve: vec![0.0; 512], gain, far, beams: None };
     match (&fs.shade, &fs.curve) {
         (Some(s), Some(c)) => DistanceShade {
             cone: s.cone as u32,
@@ -928,6 +982,8 @@ struct FrameState {
     section: i32,
     range: i32,
     shade: Option<Shade>,
+    /// The player's headlights, 0 (both broken) to 3.
+    lamps: u8,
     /// Its levels without steps (`curve`); it is the fog's.
     curve: Option<std::sync::Arc<Vec<f32>>>,
     fog: bool,
@@ -1125,6 +1181,7 @@ fn frame_state(m: &Machine, pal: &[[u8; 3]; 256]) -> FrameState {
         drops: None,
         shade,
         curve,
+        lamps: rd(m.img.link(CARS) + (g(PLAYER) << 10) + 0x1c).min(3) as u8,
         fog: weather == 6,
         backdrop: plain.is_none().then(|| ((rd16(m.img.link(HEADING)) & 0x7fff) as f64 / 32.0, y0 + g(HORIZON) as i32 as f64, g(VIEW_SCALE) as f64 / 256.0)),
         clear: shown(pal[plain.unwrap_or(0)]),
@@ -1292,6 +1349,7 @@ impl Builder<'_> {
     /// The shade at a place, for a surface all of it (a sprite, a car); `level`: the game's (`Combine::Lookup`).
     fn shade_all(&self, d: &[f64; 3], level: Option<u8>) -> [u8; 4] {
         match (self.full, level) {
+            (Some(f), _) if f.beams.is_some() => DistanceShade::BY_PLACE,
             (Some(f), _) if f.cone < 3 => DistanceShade::flat(f.level_at(dot(&self.fs.rot[0], d) as f32, dot(&self.fs.rot[2], d) as f32)),
             (Some(_), _) => DistanceShade::UNSHADED,
             (None, Some(l)) => [4 * l, 255, 255, 255],
@@ -1576,7 +1634,8 @@ fn frame_data(b: &Built, fs: &FrameState) -> FrameData {
     };
     let c = fs.clear;
     let view = View { camera, viewport: fs.rect, mirror: false, clear: Some([(c >> 16) as u8, (c >> 8) as u8, c as u8, 255]), fog: None, sky: None };
-    let full = SMOOTH_LIGHT.load(std::sync::atomic::Ordering::Relaxed).then(|| std::sync::Arc::new(full_shade(fs)));
+    let lighting = LIGHTING.load(std::sync::atomic::Ordering::Relaxed);
+    let full = (lighting > 0).then(|| std::sync::Arc::new(DistanceShade { beams: if lighting == 2 { beams(fs) } else { None }, ..full_shade(fs) }));
     FrameData { views: vec![view], meshes: vec![world_mesh(b, fs, full.as_deref())], shade: full, ..Default::default() }
 }
 
@@ -2269,6 +2328,7 @@ mod tests {
             range: 40,
             shade: None,
             curve: None,
+            lamps: 3,
             fog: false,
             backdrop: Some(((1023.0 + age).rem_euclid(1024.0), 180.0 + age, 1.0)),
             clear: 0,
@@ -2386,19 +2446,52 @@ mod tests {
         let d = full_shade(&fs);
         let colour = |d: &DistanceShade, level: f32| {
             let v = DistanceShade::flat(level);
-            d.shaded([0.4, 0.2, 0.1], false, [v[0], v[1], v[2]].map(|c| c as f32 / 255.0), 0.0, 0.0).map(|c| (c * 1000.0).round() as i32)
+            d.shaded([0.4, 0.2, 0.1], false, [v[0], v[1], v[2]].map(|c| c as f32 / 255.0), [0.0; 3], [0.0; 3]).map(|c| (c * 1000.0).round() as i32)
         };
         assert_eq!((colour(&d, 0.0), colour(&d, 8.0), colour(&d, 16.0)), ([600, 300, 150], [300, 150, 75], [0, 0, 0]));
         // straight ahead 6 units: the brightest; to the side, and far off: dark; the lights of cars: as they are
         let l = [(0.0, 6.0), (60.0, 6.0), (0.0, 250.0)].map(|(x, z)| d.level_at(x, z));
         assert!(l[0] < 0.8 && l[1] > 14.0 && l[2] > 14.5, "{l:?}");
-        assert_eq!(d.shaded([1.0, 0.0, 0.0], true, [0.0; 3], 0.0, 0.0), [1.0, 0.0, 0.0]);
+        assert_eq!(d.shaded([1.0, 0.0, 0.0], true, [0.0; 3], [0.0; 3], [0.0; 3]), [1.0, 0.0, 0.0]);
         fs.fog = true;
         assert_eq!(colour(&full_shade(&fs), 16.0), [659; 3]);
         // by day nothing by its place, a car under trees still
         (fs.fog, fs.shade) = (false, None);
         let d = full_shade(&fs);
-        assert_eq!(d.shaded([0.4, 0.2, 0.1], false, [1.0; 3], 0.0, 0.0), [0.4, 0.2, 0.1]);
+        assert_eq!(d.shaded([0.4, 0.2, 0.1], false, [1.0; 3], [0.0; 3], [0.0; 3]), [0.4, 0.2, 0.1]);
         assert_eq!(colour(&d, 8.0), [300, 150, 75]);
+    }
+
+    /// Two beams from the front of the car as it stands, one lamp lost at a time.
+    #[test]
+    fn racrally_headlights_as_beams() {
+        let mut fs = step(1.0, 0.0, 2.0);
+        fs.rot = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        fs.shade = Some(Shade { limit: 508.0, cone: 1, lights: [0.0; 4] });
+        // a car 15 ahead, its model's z to the back; the wheels a little under it
+        let body = |x: f64, y: f64, z: f64| [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0], [x, y, z]];
+        fs.cars[0].own = true;
+        fs.cars[0].parts = [body(0.0, 3.0, 15.0), body(0.0, 4.0, 15.0), body(-1.5, 3.5, 17.5), body(1.5, 3.5, 17.5), body(-1.5, 3.5, 12.5), body(1.5, 3.5, 12.5)];
+        let at = |fs: &FrameState, p: [f32; 3]| beams(fs).unwrap().gain(p, [0.0, 1.0, 0.0])[1];
+        let b = beams(&fs).unwrap();
+        assert!((b.at[2] - 18.9).abs() < 1e-4 && (b.at[1] - 3.0).abs() < 1e-4 && b.ahead == [0.0, 0.0, 1.0] && b.aside == [1.0, 0.0, 0.0] && b.up == [0.0, -1.0, 0.0], "{b:?}");
+        // the same left and right; brightest ahead; dark behind and far off
+        let (left, right) = ([-8.0, 4.0, 40.0], [8.0, 4.0, 40.0]);
+        assert!((at(&fs, left) - at(&fs, right)).abs() < 1e-5);
+        assert!(at(&fs, [0.0, 4.0, 40.0]) > 1.0 && at(&fs, [0.0, 4.0, 5.0]) < 0.3 && at(&fs, [0.0, 4.0, 400.0]) < 0.15);
+        // darker with each step of damage, the right lamp the last
+        let mut last = f32::MAX;
+        for lamps in [3, 2, 1, 0] {
+            fs.lamps = lamps;
+            let g = at(&fs, [0.0, 4.0, 40.0]);
+            assert!(g < last * 0.9, "{lamps}: {g}");
+            last = g;
+            assert_eq!(at(&fs, right) > at(&fs, left) + 0.01, lamps == 1 || lamps == 2);
+        }
+        // not in fog, nor by day
+        fs.fog = true;
+        assert!(beams(&fs).is_none());
+        (fs.fog, fs.shade) = (false, None);
+        assert!(beams(&fs).is_none());
     }
 }

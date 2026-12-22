@@ -196,6 +196,9 @@ struct ShadeCb {
     gain: [f32; 4],
     far: [f32; 4],
     curve: [f32; 512],
+    beams: [[f32; 4]; 5],
+    tails: [[f32; 4]; 8],
+    back: [[f32; 4]; 8],
 }
 
 #[repr(C)]
@@ -1575,6 +1578,12 @@ impl NativeRenderer {
                     gain: [s.gain[0], s.gain[1], 0.0, 0.0],
                     far: [s.far[0], s.far[1], s.far[2], 0.0],
                     curve: std::array::from_fn(|i| s.curve.get(i).copied().unwrap_or(0.0)),
+                    tails: s.beams.map_or([[0.0; 4]; 8], |b| b.tails),
+                    back: s.beams.map_or([[0.0; 4]; 8], |b| b.back.map(|d| [d[0], d[1], d[2], 0.0])),
+                    beams: s.beams.map_or([[0.0; 4]; 5], |b| {
+                        let v = |a: [f32; 3], w: f32| [a[0], a[1], a[2], w];
+                        [v(b.at, 1.0), v(b.ahead, b.apart), v(b.aside, b.glow), v(b.up, 0.0), [b.lamps[0], b.lamps[1], 0.0, 0.0]]
+                    }),
                 };
                 ctx.Map(&self.cb_shade, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m)).map_err(err)?;
                 std::ptr::copy_nonoverlapping(&sh as *const ShadeCb as *const u8, m.pData as *mut u8, std::mem::size_of::<ShadeCb>());

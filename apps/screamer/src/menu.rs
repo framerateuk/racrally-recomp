@@ -127,9 +127,9 @@ fn build_racrally(s: &Settings, crt: &sr_crt::SharedCrt) -> Menu {
                         *row = top(choice(
                             "lighting",
                             "Night lighting",
-                            &["Original (17 steps)", "Smooth"],
-                            s.smooth_lighting as usize,
-                            "Night and fog, Claude Renderer. Smooth: the same light in full colour, without bands or hard edges.",
+                            &["Original (17 steps)", "Smooth", "Modern headlights"],
+                            s.lighting as usize,
+                            "Claude Renderer. Smooth: the same light without bands. Modern: two real beams, red rear lights.",
                         ));
                     }
                 }
@@ -660,8 +660,8 @@ pub fn apply(ctx: &Context, menu: &mut Menu) {
                 sr_runtime::profile::hioctane_hud::set_spread(s.hud_spread);
             }
             "lighting" => {
-                s.smooth_lighting = index(menu, id) == 1;
-                sr_runtime::profile::racrally_scene::set_smooth_light(s.smooth_lighting);
+                s.lighting = index(menu, id) as u8;
+                sr_runtime::profile::racrally_scene::set_lighting(s.lighting);
             }
             "auto_first_gear" => {
                 s.auto_first_gear = index(menu, id) == 1;

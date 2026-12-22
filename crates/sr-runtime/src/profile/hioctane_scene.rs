@@ -2140,6 +2140,13 @@ pub(super) fn cpu_render(sc: &SceneData, meshes: &[FrameMesh], v: &View, shade: 
                     let iz = 1.0 / e[2];
                     (cam.proj.center[0] as f64 + cam.proj.scale[0] as f64 * e[0] * iz, cam.proj.center[1] as f64 + cam.proj.scale[1] as f64 * e[1] * iz, iz, uv[0] as f64 * iz, uv[1] as f64 * iz, c.map(|v| v * iz))
                 });
+                let normal = {
+                    let e = |k: usize| std::array::from_fn::<f64, 3, _>(|i| vs[k].0[i] as f64 - vs[0].0[i] as f64);
+                    let (a, b) = (e(1), e(2));
+                    let n = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+                    let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-20);
+                    n.map(|v| (v / l) as f32)
+                };
                 let area = (sp[1].0 - sp[0].0) * (sp[2].1 - sp[0].1) - (sp[2].0 - sp[0].0) * (sp[1].1 - sp[0].1);
                 // (on the screen, y down: clockwise when area > 0)
                 if area.abs() < 1e-9 || (mat.cull == Cull::Clockwise && area > 0.0) || (mat.cull == Cull::CounterClockwise && area < 0.0) {
@@ -2197,7 +2204,8 @@ pub(super) fn cpu_render(sc: &SceneData, meshes: &[FrameMesh], v: &View, shade: 
                                 let at = 4 * (crate::native::scene::DistanceShade::PLAIN_ROW as usize * t.width as usize + i % 64);
                                 let plain = std::array::from_fn(|k| t.pixels[at + k] as f32 / 255.0);
                                 let ex = (px - cam.proj.center[0] as f64) / cam.proj.scale[0] as f64 * z as f64;
-                                ch = d.shaded(plain, t.pixels[at + 3] == 0, [k[0], k[1], k[2]], ex as f32, z).map(|v| (v * 255.0).round());
+                                let ey = (py - cam.proj.center[1] as f64) / cam.proj.scale[1] as f64 * z as f64;
+                                ch = d.shaded(plain, t.pixels[at + 3] == 0, [k[0], k[1], k[2]], [ex as f32, ey as f32, z], normal).map(|v| (v * 255.0).round());
                             }
                         } else if matches!(tex.format, TexFormat::Rgba8) {
                             let at = 4 * ((u * tex.height as f32) as usize * tex.width as usize + (s * tex.width as f32) as usize);
