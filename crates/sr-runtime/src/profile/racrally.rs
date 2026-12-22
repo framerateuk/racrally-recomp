@@ -83,6 +83,8 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
     }
     m.install_observer("speed test", 0x279a7, speed_test)?;
     m.install_observer("automatic gears: 1st from neutral", 0x2bdfe, auto_first)?;
+    m.install_observer("menus: joystick looked at", 0x1c154, menu_stick)?;
+    m.install_observer("menus: joystick repeat", 0x1c1d5, menu_repeat)?;
     m.install_hook("joystick: gameport timing", 0x1ee21, &[0x66, 0xba, 0x01, 0x02, 0x33, 0xc0, 0xee], gameport)?;
 
     super::strt3fx::install_observers(m);
@@ -416,7 +418,8 @@ pub fn set_auto_first(on: bool) {
 /// remember having to press a button to put the car into gear even when using auto. It was annoying!" Here the
 /// accelerator does it: in the gearbox (`2bbca`), before the player's request (`[106b04]`: 1 up, -1 down) is looked at,
 /// a gear-up is asked for when the player's own car (EDI) has automatic gears (`+254h`), is in neutral (`+0bch`), has
-/// its accelerator pressed (`[106af8]`) and no gear key is pressed. Manual gears, and reverse (gear down in neutral),
+/// its accelerator pressed (`[106af8]`) and no gear key is pressed, once it may go (`+14h` = 1, set at "Go!", `2f6a7`;
+/// before that a gear is a false start). Manual gears, and reverse (gear down in neutral),
 /// as they were.
 fn auto_first(m: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
     if !AUTO_FIRST.load(Relaxed) {
@@ -427,7 +430,7 @@ fn auto_first(m: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
         let global = |a: u32| mem::rd32(m.img.link(a));
         let player = m.img.link(0x10293c).wrapping_add(global(0x123214) << 10);
         let request = m.img.link(0x106b04);
-        if car == player && mem::rd32(car + 0x254) != 0 && mem::rd32(car + 0xbc) == 0 && global(0x106af8) as i32 > 0 && mem::rd32(request) == 0 {
+        if car == player && mem::rd32(car + 0x14) == 1 && mem::rd32(car + 0x254) != 0 && mem::rd32(car + 0xbc) == 0 && global(0x106af8) as i32 > 0 && mem::rd32(request) == 0 {
             mem::wr32(request, 1);
         }
     }
@@ -450,6 +453,37 @@ pub fn calibration() -> [u8; 25] {
         d.copy_from_slice(&v.to_le_bytes());
     }
     b
+}
+
+/// The menus take a joystick held to one side as repeated arrow keys, as often as 25 times a second and with no wait
+/// after the first (`1c153`: `[802b8]` = the tick it is looked at again, 0 = at once): hard to move by one option.
+/// Here the first repeat waits 0.4 s, the next ones 0.14 s each (`REPEAT`, ticks of 1/50 s); a stick let go or pushed
+/// the other way is seen at once.
+const REPEAT: (u32, u32) = (20, 7);
+/// The direction held (0 = none), as `menu_direction`.
+static MENU_HELD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// The direction the menus see: beyond a third of the way (`1c1dc`: 55h of 100h).
+fn menu_direction() -> i32 {
+    use crate::joystick::{FULL, GAMEPORT};
+    let side = |v: i32| if v.abs() * 3 >= FULL { v.signum() } else { 0 };
+    side(GAMEPORT.axis(0)) + 3 * side(GAMEPORT.axis(3) - GAMEPORT.axis(1))
+}
+
+fn menu_stick(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
+    if menu_direction() != MENU_HELD.load(Relaxed) {
+        MENU_HELD.store(0, Relaxed);
+        unsafe { mem::wr32(m.img.link(0x802b8), 0) };
+    }
+    HookResult::Resume(tramp)
+}
+
+fn menu_repeat(_: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
+    let now = menu_direction();
+    if now != 0 {
+        f.ebx = if MENU_HELD.swap(now, Relaxed) == now { REPEAT.1 } else { REPEAT.0 };
+    }
+    HookResult::Resume(tramp)
 }
 
 /// The gameport's timing loop (up to EBX reads): the counts of X and Y to `[802c0]` / `[802c2]` (0: no joystick), the

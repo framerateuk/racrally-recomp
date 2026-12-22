@@ -414,7 +414,8 @@ pub(crate) fn racrally_pad(player: &sr_input::PadSettings) -> sr_input::PadSetti
 }
 
 /// RAC Rally's keys on the controller: A = Enter, B = P (pause) in a stage and Esc (back) in the menus (`HIO_B_KEY`),
-/// X = Y (the answer to "Retire (y/n)"), Y = C (camera), Menu = Esc, View = F12 (the settings), the D-pad = arrows.
+/// X = Y (the answer to "Retire (y/n)"), Y = C (camera), Menu = Esc, View = F12 (the settings), LB / RB = Page Up / Down
+/// (the settings' tabs; the game does not get them, `key_event`), the D-pad = arrows.
 fn racrally_keys() -> Vec<(sr_input::Source, u8, bool)> {
     use sr_input::Source;
     vec![
@@ -424,6 +425,8 @@ fn racrally_keys() -> Vec<(sr_input::Source, u8, bool)> {
         (Source::Button(0x8000), 0x2e, false),
         (Source::Button(0x0010), 0x01, false),
         (Source::Button(0x0020), 0x58, false),
+        (Source::Button(0x0100), 0x49, true),
+        (Source::Button(0x0200), 0x51, true),
         (Source::Button(0x0001), 0x48, true),
         (Source::Button(0x0002), 0x50, true),
         (Source::Button(0x0004), 0x4b, true),
@@ -440,6 +443,11 @@ fn pad_for(game: &Path, player: &sr_input::PadSettings) -> sr_input::PadSettings
     } else {
         player.clone()
     }
+}
+
+/// When the driving keys (and the D-pad, which sends them) count as the joystick too: in RAC Rally only in a stage.
+fn keyboard_when(game: &Path) -> Option<fn() -> bool> {
+    is_racrally(game).then_some(sr_runtime::profile::racrally::in_stage as fn() -> bool)
 }
 
 /// The game's own keys on the controller (None: the menu buttons of the settings).
@@ -867,6 +875,7 @@ fn main() -> ExitCode {
                 sr_input::InputConfig {
                     pad: Arc::new(Mutex::new(pad)),
                     keyboard: Some(keys),
+                    keyboard_when: keyboard_when(&disc),
                     menu_keys: settings.menu_buttons,
                     game_keys: game_keys_for(&disc),
                     script: Some(script),
@@ -948,6 +957,7 @@ fn main() -> ExitCode {
     let keyboard_cell: Arc<OnceLock<Arc<sr_input::KeyboardState>>> = Arc::new(OnceLock::new());
     // Keys from the window, scripted keys and the controller's menu buttons: to the overlay
     // while it is open, otherwise to the guest (and the keyboard merge).
+    let racrally = is_racrally(&disc);
     let key_event = {
         let (overlay, menu_ctx, keyboard_cell, crt) = (overlay.clone(), menu_ctx.clone(), keyboard_cell.clone(), crt.clone());
         let after_e0 = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1007,6 +1017,10 @@ fn main() -> ExitCode {
                 }
             }
             if taken {
+                return;
+            }
+            // RAC Rally: LB / RB (its gears) are Page Up / Down only for the settings
+            if racrally && matches!(sc & 0x7f, 0x49 | 0x51) {
                 return;
             }
             // Hi-Octane's B (HIO_B_KEY): the missile's key in a race, Esc (back) in the menus; let go as pressed
@@ -1086,6 +1100,7 @@ fn main() -> ExitCode {
         sr_input::InputConfig {
             pad: pad.clone(),
             keyboard: controller.then_some(keys),
+            keyboard_when: keyboard_when(&disc),
             menu_keys: settings.menu_buttons,
             game_keys: game_keys_for(&disc),
             script,
