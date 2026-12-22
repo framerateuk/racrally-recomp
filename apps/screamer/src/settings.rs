@@ -785,7 +785,7 @@ fn racrally_header(ini: &str) -> String {
     let head = "; RAC Rally settings. Edit while the game is not running.\n\
                 \n\
                 [game]\n\
-                ; not used: the game is RALLYC\\ (the installed game) and disc\\ (its CD image) beside the program\n";
+                ; not used: the game is installed from your CD image beside the program, into RALLYC\\\n";
     format!("{head}{}", &ini[at..])
 }
 

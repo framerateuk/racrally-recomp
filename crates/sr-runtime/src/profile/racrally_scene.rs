@@ -1,5 +1,5 @@
 //! Stage 4: RAC Rally's road, scenery and cars for the native renderer (`sr_scene`), read from the game's memory and its work
-//! file (Retrodeck `games/windows/RAC Rally Championship Recomp/PLAN.md`, "Stage 3 survey").
+//! file.
 //!
 //! At a stage's load the game writes its whole geometry to `C:\SR\VAR\CRSFILE1`, in blocks of 16 sections across the
 //! road; it keeps eight blocks in memory and draws, far to near, the quads and the sprites (trees, people) of the

@@ -1,6 +1,6 @@
 //! Stage 4: Hi-Octane's world for the native renderer (`sr_scene`), read from the game's memory.
 //!
-//! The engine is Magic Carpet's (Retrodeck `games/windows/Hi Octane Recomp/PLAN.md`, "Stage 3 survey"). The level
+//! The engine is Magic Carpet's (as a survey of the program showed). The level
 //! (`[b92f8]`) holds a grid of 256 columns x 160 rows of 12-byte cells at +62C8Ch: +0 the shade of the cell's corner
 //! (8.8: level 32 is the texel as it is, lower levels go toward the fog colour, higher ones toward black, through the
 //! shade table at `155cf8`), +2 the corner's height, +4 the cell's tile (`[dc660 + 4 n]`: 64 x 64 texels, rows of 256
