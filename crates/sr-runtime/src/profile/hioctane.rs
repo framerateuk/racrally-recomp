@@ -272,7 +272,7 @@ fn system(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
 /// frame; DOSBox at twice the cycles races twice as fast). the DOSBox Pure (77,000 cycles x 1.6) gives about
 /// 31 turns a second on the starting grid, slower on busy tracks: it ran as fast as the PC allowed. The pictures are
 /// paced to the player's game speed (`pacing::game_hz`, the settings' Gameplay tab, 15..30), 22 a second by default
-/// (a player, 21 Dec 2026: "22 felt much more like the game felt"; at 30 the busy tracks race too fast). The menus (no
+/// (a player: "22 felt much more like the game felt"; at 30 the busy tracks race too fast). The menus (no
 /// world drawn for the picture) at `MENU_HZ`. `SR_FRAME_HZ` overrides all of it (tests; 0 = unpaced).
 /// The step's due time and the time between steps (None: unpaced); not waited for.
 fn pace() -> Option<(std::time::Instant, std::time::Duration)> {

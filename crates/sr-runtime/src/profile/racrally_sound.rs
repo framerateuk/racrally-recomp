@@ -22,7 +22,7 @@ const SMP_STOPPED: u32 = 8;
 const MIX_RATE: u32 = 22_050;
 /// The most the game asks for in one buffer.
 const BUFFER: u32 = 0x2000;
-/// The effects against the CD music as DOSBox plays them (a recording of the package: a menu beep, the countdown
+/// The effects against the CD music as DOSBox plays them (a recording of the DOSBox package: a menu beep, the countdown
 /// and the crowd at 0.92 of what AIL's own volumes give, the music at full level). `SR_SFX_GAIN` sets another.
 const LEVEL: f32 = 0.92;
 

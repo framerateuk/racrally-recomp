@@ -24,6 +24,7 @@ mod dosmem;
 mod hio_patch;
 mod launcher;
 mod menu;
+mod rac_install;
 mod settings;
 mod welcome;
 
@@ -76,9 +77,7 @@ pub const RACRALLY_BUILD: bool = match option_env!("SR_GAME") {
 };
 
 /// What the RAC Rally build needs beside the program.
-const RACRALLY_NEEDS: &str = "RAC Rally Recomp runs from your own copy of Network Q RAC Rally Championship. Next to RACRallyRecomp.exe, put:\n\n\
-    - the installed game's folder, RALLYC (with RAL.EXE and FILES), and\n\
-    - its CD image (.cue and .bin), in a folder named disc.\n\n\
+const RACRALLY_NEEDS: &str = "RAC Rally Recomp runs from your own copy of Network Q RAC Rally Championship. Next to RACRallyRecomp.exe, put your CD as a CD image (.cue and .bin). The game is installed from it the first time, and its music is played from it.\n\n\
     See the README for the details.";
 
 /// What the Hi-Octane build needs beside the program.
@@ -176,27 +175,37 @@ fn parse_args() -> Result<Args, String> {
         a.exe = hioctane_exe(&exe_dir.join("HIOCTANE")).unwrap_or("HIOCTANE.EXE").into();
         a.folder = Some(exe_dir.join("HIOCTANE"));
     }
-    racrally_beside(&exe_dir, &mut a);
     Ok(a)
 }
 
 /// RAC Rally: the game in `RALLYC\` beside the program when none is named, and its CD image (`disc\`, beside the
-/// program or in the game's folder) when that is not named (the game checks for its CD drive and reads from it).
-fn racrally_beside(exe_dir: &Path, a: &mut Args) {
+/// program or in the game's folder) when that is not named (the game checks for its CD drive and plays its music
+/// from it). Not installed yet, or not all of it: installed from the CD image (`rac_install`).
+fn racrally_beside(exe_dir: &Path, a: &mut Args) -> Result<(), String> {
     let beside = exe_dir.join("RALLYC");
-    if a.folder.is_none() && a.disc.is_none() && is_racrally(&beside) {
-        a.folder = Some(beside);
+    let own = a.folder.is_none() && a.disc.is_none();
+    if a.disc.is_none() && (own || a.folder.as_ref().is_some_and(|g| is_racrally(g))) {
+        let mut dirs = vec![exe_dir.join("disc"), exe_dir.to_path_buf(), beside.clone()];
+        dirs.extend(a.folder.clone());
+        a.disc = rac_install::find_cd(&dirs)?;
     }
-    let Some(game) = a.folder.clone().filter(|g| is_racrally(g)) else { return };
-    a.exe = "RAL.EXE".into();
-    if a.disc.is_none() {
-        a.disc = [exe_dir.join("disc"), exe_dir.to_path_buf(), game].iter().find_map(|dir| {
-            let mut v: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok().map(|e| e.path())).collect();
-            v.retain(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("cue") || x.eq_ignore_ascii_case("iso")));
-            v.sort();
-            v.into_iter().next()
-        });
+    if own {
+        // (a minimum installation leaves its films on the CD)
+        let whole = is_racrally(&beside) && ["FMV/INTRO", "SNDS", "GFX", "GRAPHICS"].iter().all(|p| beside.join("FILES").join(p).exists());
+        if let Some(image) = a.disc.as_ref().filter(|_| !whole) {
+            rac_install::install(image, &beside)?;
+        }
+        if is_racrally(&beside) {
+            a.folder = Some(beside);
+        }
     }
+    if a.folder.as_ref().is_some_and(|g| is_racrally(g)) {
+        a.exe = "RAL.EXE".into();
+        if a.disc.is_none() {
+            return Err(format!("The game is there, but not its CD image: it looks for its CD.\n\n{RACRALLY_NEEDS}"));
+        }
+    }
+    Ok(())
 }
 
 /// Screamer 2 next to the program, run when no game is named on the command line. Either an
@@ -379,18 +388,40 @@ fn prepare_racrally(sr: &Path, game: &Path, controller: bool) -> Result<sr_input
     let own = sr.join("VAR").join("RALLYC.CFG");
     let read = std::fs::read(&own).or_else(|_| std::fs::read(game.join("VAR").join("RALLYC.CFG")));
     let calibration = sr_runtime::profile::racrally::calibration();
+    std::fs::create_dir_all(sr.join("VAR")).map_err(|e| e.to_string())?;
+    // INSTALL.EXE's note (the game stops without it): a full installation (3), the CD in drive D:, English (0).
+    // Always ours, over the game's: another PC's may name another drive.
+    let zog = sr.join("VAR").join("RALLYC.ZOG");
+    std::fs::write(&zog, b"R3B5\x03d\x00").map_err(|e| format!("cannot write {}: {e}", zog.display()))?;
+    let mut keys = racrally_file_keys(&[]);
     match read {
         Ok(mut cfg) if cfg.starts_with(b"R3CI") && cfg.len() > 0x60 + calibration.len() => {
             cfg[0x54] = controller as u8;
             cfg[0x60..0x60 + calibration.len()].copy_from_slice(&calibration);
-            std::fs::create_dir_all(sr.join("VAR")).map_err(|e| e.to_string())?;
             std::fs::write(&own, &cfg).map_err(|e| format!("cannot write {}: {e}", own.display()))?;
+            keys = racrally_file_keys(&cfg);
             log::write(Level::Info, format_args!("{}: {}", own.display(), if controller { "joystick (controller)" } else { "keyboard" }));
         }
-        // the game starts with its own defaults then (the keyboard) and writes the file itself
-        _ => log::write(Level::Warn, format_args!("no VAR\\RALLYC.CFG of RAC Rally's: its default controls (keyboard) this time")),
+        // the first start: made from the game's own defaults, as it looks for the file
+        _ => {
+            log::write(Level::Info, format_args!("no VAR\\RALLYC.CFG yet: from the game's defaults, {}", if controller { "joystick (controller)" } else { "keyboard" }));
+            sr_runtime::profile::racrally::make_settings(own, controller);
+        }
     }
-    Ok(sr_input::KeyboardKeys::default())
+    RAC_CAMERA_KEY.store(keys.1, std::sync::atomic::Ordering::Relaxed);
+    Ok(keys.0)
+}
+
+/// The key the controller's Y sends: the game's camera key, as its settings file has it.
+static RAC_CAMERA_KEY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(sr_runtime::profile::racrally::KEYS[6]);
+
+/// The keys of RAC Rally's settings file (58h, in the order of `racrally::KEYS`) that the controller's mapping needs:
+/// the gears, which count as the joystick's buttons while a controller is used (the game reads only one of the two),
+/// and the camera. A key with a code of the game's own (66h and up: the arrows and the like) or none: the usual one.
+fn racrally_file_keys(cfg: &[u8]) -> (sr_input::KeyboardKeys, u8) {
+    let usual = sr_runtime::profile::racrally::KEYS;
+    let key = |i: usize| cfg.get(0x58 + i).copied().filter(|k| (1..0x59).contains(k)).unwrap_or(usual[i]);
+    (sr_input::KeyboardKeys { gear_up: key(4), gear_down: key(5), ..Default::default() }, key(6))
 }
 
 /// RAC Rally's controller, as its DOSBox package's map (`games/dos/Network Q RAC Rally Championship`): the analog
@@ -418,7 +449,7 @@ pub(crate) fn racrally_pad(player: &sr_input::PadSettings) -> sr_input::PadSetti
 const RAC_START_KEY: u8 = 0x7a;
 
 /// RAC Rally's keys on the controller: A = Enter, B = Esc (back) in the menus and nothing while driving (`HIO_B_KEY`),
-/// X = Y (the answer to "Retire (y/n)" from the keyboard's Esc), Y = C (camera), Menu = `RAC_START_KEY`, View = F12 (the settings), LB / RB = Page Up / Down
+/// X = Y (the answer to "Retire (y/n)" from the keyboard's Esc), Y = the camera key (C), Menu = `RAC_START_KEY`, View = F12 (the settings), LB / RB = Page Up / Down
 /// (the settings' tabs; the game does not get them, `key_event`), the D-pad = arrows.
 fn racrally_keys() -> Vec<(sr_input::Source, u8, bool)> {
     use sr_input::Source;
@@ -426,7 +457,7 @@ fn racrally_keys() -> Vec<(sr_input::Source, u8, bool)> {
         (Source::Button(0x1000), 0x1c, false),
         (Source::Button(0x2000), HIO_B_KEY, false),
         (Source::Button(0x4000), 0x15, false),
-        (Source::Button(0x8000), 0x2e, false),
+        (Source::Button(0x8000), RAC_CAMERA_KEY.load(std::sync::atomic::Ordering::Relaxed), false),
         (Source::Button(0x0010), RAC_START_KEY, false),
         (Source::Button(0x0020), 0x58, false),
         (Source::Button(0x0100), 0x49, true),
@@ -755,6 +786,16 @@ fn main() -> ExitCode {
         if let Some(exe) = hioctane_exe(&game).filter(|_| is_hioctane(&game)) {
             args.exe = exe.into();
             args.folder = Some(game);
+        }
+    }
+    // RAC Rally build: the game beside the program, installed there from the CD image the first time
+    if RACRALLY_BUILD || args.folder.as_ref().is_some_and(|f| is_racrally(f)) {
+        let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
+        if let Err(e) = racrally_beside(&exe_dir, &mut args) {
+            log::write(Level::Error, format_args!("RAC Rally: {e}"));
+            log::flush();
+            firstrun::message(&format!("RAC Rally cannot start.\n\n{e}"), true);
+            return ExitCode::FAILURE;
         }
     }
     // Hi-Octane: Bullfrog's revision put in place from the player's patch, if the game is not revised yet

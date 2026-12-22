@@ -137,6 +137,7 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
     }
     super::racrally_scene::install(m)?;
     m.install_observer("automatic gears: 1st from neutral", 0x2bdfe, auto_first)?;
+    m.install_observer("settings file looked for", 0x19d83, settings_wanted)?;
     m.install_observer("driving: pause and retire keys", 0x2a7ba, driving_keys)?;
     m.install_observer("menus: joystick looked at", 0x1c154, menu_stick)?;
     m.install_observer("menus: joystick repeat", 0x1c1d5, menu_repeat)?;
@@ -523,7 +524,7 @@ pub fn set_auto_first(on: bool) {
     AUTO_FIRST.store(on, Relaxed);
 }
 
-/// With automatic gears the game still wants a gear-up press to leave neutral (at every start): tested 22 Dec 2026: "I
+/// With automatic gears the game still wants a gear-up press to leave neutral (at every start; a player: "I
 /// remember having to press a button to put the car into gear even when using auto. It was annoying!" Here the
 /// accelerator does it: in the gearbox (`2bbca`), before the player's request (`[106b04]`: 1 up, -1 down) is looked at,
 /// a gear-up is asked for when the player's own car (EDI) has automatic gears (`+254h`), is in neutral (`+0bch`), has
@@ -552,6 +553,48 @@ fn auto_first(m: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
 /// The counts of an axis at rest and at its ends (`calibration` tells the game).
 const REST: i32 = 1124;
 const SPAN: i32 = 1024;
+
+/// The settings file to make as the game looks for it (none is there yet), and whether for the controller.
+static MAKE_SETTINGS: std::sync::Mutex<Option<(std::path::PathBuf, bool)>> = std::sync::Mutex::new(None);
+
+pub fn make_settings(path: std::path::PathBuf, controller: bool) {
+    *MAKE_SETTINGS.lock().unwrap() = Some((path, controller));
+}
+
+/// The parts of the settings file `VAR\RALLYC.CFG`, from 10h on, one after the other: where the game has them and
+/// their sizes (as it writes the file, `19e2c`).
+const SETTINGS_PARTS: [(u32, usize); 8] =
+    [(0x724f8, 0x21), (0x72554, 0x10), (0x76364, 0x38), (0x763a3, 1), (0x7ff5a, 1), (0x763c0, 0x3b3c), (0x7da74, 4), (0x86ce4, 4)];
+
+/// The keys of a first settings file (58h): left, right, accelerate, brake (the arrows, in the game's own codes), gear
+/// up and down (Q, A), camera (C), pause (P). As in the README; the controller's mapping takes its keys from the file.
+pub const KEYS: [u8; 8] = [0x68, 0x69, 0x66, 0x6b, 0x10, 0x1e, 0x2e, 0x19];
+
+/// A first settings file from the game's own defaults (`parts`, as `SETTINGS_PARTS`): "R3CI", the controls (54h:
+/// 0 keyboard, 1 joystick) with the virtual joystick's calibration, and `KEYS` (the original's are Z X ' / ; . C P).
+fn settings_file(parts: &[Vec<u8>], controller: bool) -> Vec<u8> {
+    let mut f = b"R3CI".to_vec();
+    f.resize(0x10, 0);
+    parts.iter().for_each(|p| f.extend_from_slice(p));
+    f.resize(0x4000, 0);
+    f[0x54] = controller as u8;
+    f[0x58..0x60].copy_from_slice(&KEYS);
+    let c = calibration();
+    f[0x60..0x60 + c.len()].copy_from_slice(&c);
+    f
+}
+
+/// The game is about to read its settings file (`19d83`; its defaults are in place): made first if there is none.
+fn settings_wanted(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
+    if let Some((path, controller)) = MAKE_SETTINGS.lock().unwrap().take() {
+        let parts: Vec<Vec<u8>> = SETTINGS_PARTS.iter().map(|&(at, n)| (0..n as u32).map(|i| unsafe { mem::rd8(m.img.link(at) + i) }).collect()).collect();
+        match std::fs::write(&path, settings_file(&parts, controller)) {
+            Ok(()) => crate::info!("made {} from the game's defaults", path.display()),
+            Err(e) => crate::error!("cannot write {}: {e}", path.display()),
+        }
+    }
+    HookResult::Resume(tramp)
+}
 
 /// The settings file's calibration (`VAR\RALLYC.CFG` 60h: FFh = calibrated, then six dwords: X left, right, centre,
 /// Y back, forward, centre) for the counts `gameport` gives.
@@ -619,6 +662,17 @@ fn gameport(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_settings_file() {
+        let parts: Vec<Vec<u8>> = SETTINGS_PARTS.iter().enumerate().map(|(i, p)| vec![i as u8 + 1; p.1]).collect();
+        let f = settings_file(&parts, true);
+        assert_eq!((f.len(), &f[..5]), (0x4000, &b"R3CI\0"[..]));
+        // the parts where the game reads them: name 10h, 31h, options 41h, 79h, 7ah, records 7bh
+        assert_eq!((f[0x10], f[0x31], f[0x41], f[0x79], f[0x7a], f[0x7b], f[0x3bb7], f[0x3bbb]), (1, 2, 3, 4, 5, 6, 7, 8));
+        assert_eq!((f[0x54], &f[0x58..0x60], &f[0x60..0x79]), (1, &KEYS[..], &calibration()[..]));
+        assert_eq!(settings_file(&parts, false)[0x54], 0);
+    }
 
     #[test]
     fn cd_positions_survive_milliseconds() {
