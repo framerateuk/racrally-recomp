@@ -499,6 +499,7 @@ impl Sound {
             right: g,
             looping: looped,
             loop_start: 0,
+            open: false,
         });
         self.handles[slot] = Handle { voice: Some(voice), id };
     }

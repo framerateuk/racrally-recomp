@@ -472,6 +472,7 @@ fn start_sample(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
                     right,
                     looping,
                     loop_start: 0,
+                    open: false,
                 }));
             }
             None if !looping => {

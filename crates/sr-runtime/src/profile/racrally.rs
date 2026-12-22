@@ -125,7 +125,7 @@ fn dos_block(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
 }
 
 // ---------------------------------------------------------------------------------------
-// Miles AIL: the timers on the scheduler; no digital driver and no CD music yet.
+// Miles AIL: the timers on the scheduler; the samples are in `racrally_sound`.
 
 fn install_miles(m: &mut Machine) -> Result<(), String> {
     /// The debug wrappers' prologues: `push ebx [/ push esi] / push edi / push ebp / sub esp, n`.
@@ -138,30 +138,7 @@ fn install_miles(m: &mut Machine) -> Result<(), String> {
     m.install_hook("AIL_release_timer_handle", 0x4cdc0, SHORT, timer_release)?;
     m.install_hook("AIL_startup", 0x46180, &[0x53, 0x56, 0x57, 0x55, 0x83, 0xec, 0x04], answer)?;
     m.install_hook("AIL_shutdown", 0x4e0b0, &[0x53, 0x56, 0x57, 0x55, 0x83, 0x3d], answer)?;
-    // (name, address, prologue, answer): no driver installs (1), so no samples
-    let silent: &[(&'static str, u32, &[u8], u32)] = &[
-        ("AIL_set_preference", 0x4dea0, LONG, 0),
-        ("AIL_install_DIG_INI", 0x4c980, LONG, 1),
-        ("AIL_allocate_sample_handle", 0x4c6c0, LONG, 0),
-        ("AIL_init_sample", 0x4c440, SHORT, 0),
-        ("AIL_set_sample_address", 0x4c250, SHORT, 0),
-        ("AIL_set_sample_type", 0x4c180, SHORT, 0),
-        ("AIL_start_sample", 0x4c0d0, SHORT, 0),
-        ("AIL_stop_sample", 0x4c020, SHORT, 0),
-        ("AIL_set_sample_playback_rate", 0x4be00, SHORT, 0),
-        ("AIL_set_sample_volume", 0x4bd40, SHORT, 0),
-        ("AIL_set_sample_pan", 0x4bc80, SHORT, 0),
-        ("AIL_set_sample_loop_count", 0x4bbc0, SHORT, 0),
-        ("AIL_set_sample_loop_block", 0x4baf0, SHORT, 0),
-        ("AIL_sample_status", 0x4b9f0, LONG, 2), // done
-        ("AIL_set_digital_master_volume", 0x4b530, SHORT, 0),
-        ("AIL_minimum_sample_buffer_size", 0x4b090, SHORT, 1024),
-        ("AIL_sample_buffer_ready", 0x4af90, LONG, u32::MAX), // none
-        ("AIL_load_sample_buffer", 0x4aea0, SHORT, 0),
-    ];
-    for &(name, at, prologue, value) in silent {
-        m.install_hook_arg(name, at, prologue, answer, value)?;
-    }
+    super::racrally_sound::install(m)?;
     m.install_hook("AIL_redbook_open", 0x476f0, LONG, cd_open)?;
     m.install_hook("AIL_redbook_close", 0x47640, SHORT, cd_stop)?;
     m.install_hook("AIL_redbook_track_info", 0x471f0, SHORT, cd_track_info)?;

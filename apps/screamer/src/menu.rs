@@ -99,14 +99,23 @@ fn build_racrally(s: &Settings, crt: &sr_crt::SharedCrt) -> Menu {
     let mut m = build_for(s, crt, false);
     let keep = [
         "mode", "resolution", "aspect", "vsync", "show_fps", "input", "steer_dead_zone", "trigger_dead_zone", "steer_sensitivity", "steer_curve",
-        "pedal_curve", "master", "music",
+        "pedal_curve", "master", "music", "sfx", "mixing",
     ];
-    // (no sound effects yet)
+    for row in m.tabs.iter_mut().flat_map(|t| &mut t.rows) {
+        if matches!(row, Row::Item { item, .. } if item.id == "mixing") {
+            *row = top(choice(
+                "mixing",
+                "Sound effect mixing",
+                &["Original (22 kHz)", "Full rate (44.1 kHz)"],
+                (!s.original_mixing) as usize,
+                "Original: mixed at 22050 Hz like the game's own sound driver. Full: smoother pitch changes.",
+            ));
+        }
+    }
     for t in &mut m.tabs {
         match t.title.as_str() {
             "Display" | "Controls" | "Audio" => t.rows.retain(|r| match r {
                 Row::Group { .. } => false,
-                Row::Section(title) => title != "Mixing",
                 Row::Item { item, .. } => keep.contains(&item.id.as_str()),
                 _ => true,
             }),
@@ -676,7 +685,8 @@ mod tests {
         let m = build_racrally(&Settings::default(), &sr_crt::CrtLive::new(Default::default(), None));
         assert!(m.layout_problems().is_empty(), "{:#?}", m.layout_problems());
         assert!(matches!(m.item("auto_first_gear").map(|i| &i.value), Some(Value::Choice { index: 1, .. })));
-        assert!(m.item("mode").is_some() && m.item("steer_dead_zone").is_some() && m.item("autopilot").is_none() && m.item("music").is_some() && m.item("sfx").is_none());
+        assert!(m.item("mode").is_some() && m.item("steer_dead_zone").is_some() && m.item("autopilot").is_none() && m.item("music").is_some() && m.item("sfx").is_some());
+        assert!(matches!(m.item("mixing").map(|i| &i.value), Some(Value::Choice { options, .. }) if options[0].contains("22 kHz")));
     }
 
     #[test]

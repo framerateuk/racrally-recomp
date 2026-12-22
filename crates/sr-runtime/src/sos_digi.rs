@@ -256,6 +256,7 @@ pub fn start_sample(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
                 right: r,
                 looping: loops == u32::MAX,
                 loop_start: 0,
+                open: false,
             });
         }
     }
@@ -472,6 +473,7 @@ pub mod sos3 {
                     looping: loops == u32::MAX,
                     // flag 40h: loop from the loop point (+30h); the game's records loop whole
                     loop_start: if v.field(rec::FLAGS) & 0x40 != 0 { v.field(rec::LOOP_POINT) } else { 0 },
+                    open: false,
                 });
             }
         }

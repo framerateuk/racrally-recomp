@@ -13,9 +13,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const RATE: u32 = 44_100;
-/// The rate the game asks HMI's digital driver to mix at (one quarter of [`RATE`]).
+/// The rate the game asks HMI's digital driver to mix at (one quarter of [`RATE`]); another game's:
+/// [`Audio::set_original_rate`].
 pub const ORIGINAL_RATE: u32 = 11_025;
-const HOLD: u32 = RATE / ORIGINAL_RATE;
 
 /// A music source: fills interleaved stereo frames at [`RATE`]; returns frames written
 /// (fewer than requested = finished).
@@ -36,6 +36,8 @@ pub struct Voice {
     pub looping: bool,
     /// Where a loop goes back to (frames; 0 = the whole sample loops).
     pub loop_start: u32,
+    /// A stream: more samples may follow ([`Audio::append`]), so its end is a silent wait, not the end.
+    pub open: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -62,6 +64,8 @@ struct MixerState {
     /// Sound effects mixed as the 1997 driver did: at 11025 Hz, nearest sample, hard
     /// clipping, each mixed sample held for four output samples (an unfiltered DAC).
     original: bool,
+    /// The original driver's rate (a whole fraction of [`RATE`]).
+    original_rate: u32,
     /// Original mixing: the sample being held and how many output frames it has left.
     held: (f32, f32),
     hold_left: u32,
@@ -108,7 +112,7 @@ impl MixerState {
                         voice.pos = start + (voice.pos - n as f64) % (n as f64 - start);
                         i = voice.pos as usize;
                     } else {
-                        return false;
+                        return voice.open;
                     }
                 }
                 let (l, r) = if voice.channels == 2 {
@@ -131,7 +135,7 @@ impl MixerState {
 }
 
 impl MixerState {
-    /// Sound effects at 11025 Hz into `out` (44.1 kHz stereo, added).
+    /// Sound effects at the original rate into `out` (44.1 kHz stereo, added).
     fn mix_original(&mut self, out: &mut [f32], gain: f32) {
         for f in 0..out.len() / 2 {
             if self.hold_left == 0 {
@@ -151,12 +155,12 @@ impl MixerState {
                     let (sl, sr) = if voice.channels == 2 { (voice.samples[i * 2], voice.samples[i * 2 + 1]) } else { (voice.samples[i], voice.samples[i]) };
                     l += sl * voice.left;
                     r += sr * voice.right;
-                    voice.pos += voice.rate as f64 / ORIGINAL_RATE as f64;
+                    voice.pos += voice.rate as f64 / self.original_rate as f64;
                 }
                 // the driver's 16-bit mix saturates
                 self.held = ((l * gain).clamp(-1.0, 1.0), (r * gain).clamp(-1.0, 1.0));
-                self.hold_left = HOLD;
-                self.voices.retain(|v| v.looping || (v.pos as usize) < v.samples.len() / v.channels.max(1) as usize);
+                self.hold_left = RATE / self.original_rate;
+                self.voices.retain(|v| v.looping || v.open || (v.pos as usize) < v.samples.len() / v.channels.max(1) as usize);
             }
             out[f * 2] += self.held.0;
             out[f * 2 + 1] += self.held.1;
@@ -191,6 +195,7 @@ impl Audio {
                 scratch: Vec::new(),
                 paused: false,
                 original: true,
+                original_rate: ORIGINAL_RATE,
                 held: (0.0, 0.0),
                 hold_left: 0,
             })),
@@ -235,6 +240,23 @@ impl Audio {
     /// Sound effects mixed as the original driver did (11025 Hz) or at the full rate.
     pub fn set_original_mixing(&self, on: bool) {
         self.state.lock().unwrap().original = on;
+    }
+
+    /// The rate the game's own driver mixes at (a whole fraction of [`RATE`]).
+    pub fn set_original_rate(&self, rate: u32) {
+        let mut s = self.state.lock().unwrap();
+        s.original_rate = rate;
+        s.hold_left = 0;
+    }
+
+    /// More samples for a stream (an `open` voice).
+    pub fn append(&self, id: u32, samples: &[f32]) {
+        self.update_voice(id, |v| {
+            let end = (v.samples.len() / v.channels.max(1) as usize) as f64;
+            // it ran dry: go on with what comes now
+            v.pos = v.pos.min(end);
+            Arc::make_mut(&mut v.samples).extend_from_slice(samples);
+        });
     }
 
     /// Pause: output silence and hold music and sound effects where they are.
@@ -397,11 +419,11 @@ mod tests {
     }
 
     fn state(original: bool) -> MixerState {
-        MixerState { volumes: Volumes::default(), music: None, voices: Vec::new(), next_id: 1, scratch: Vec::new(), paused: false, original, held: (0.0, 0.0), hold_left: 0 }
+        MixerState { volumes: Volumes::default(), music: None, voices: Vec::new(), next_id: 1, scratch: Vec::new(), paused: false, original, original_rate: ORIGINAL_RATE, held: (0.0, 0.0), hold_left: 0 }
     }
 
     fn voice(samples: Vec<f32>, rate: u32) -> Voice {
-        Voice { id: 1, samples: Arc::new(samples), channels: 1, rate, pos: 0.0, left: 1.0, right: 1.0, looping: false, loop_start: 0 }
+        Voice { id: 1, samples: Arc::new(samples), channels: 1, rate, pos: 0.0, left: 1.0, right: 1.0, looping: false, loop_start: 0, open: false }
     }
 
     #[test]
@@ -424,6 +446,27 @@ mod tests {
         m.mix(&mut out);
         let left: Vec<f32> = out.iter().step_by(2).copied().collect();
         assert_eq!(left, vec![0.1, 0.1, 0.1, 0.1, 0.3, 0.3, 0.3, 0.3]);
+    }
+
+    #[test]
+    fn a_stream_waits_for_more_and_ends_when_closed() {
+        for original in [true, false] {
+            let mut m = state(original);
+            m.original_rate = 22_050;
+            m.voices.push(Voice { open: true, ..voice(vec![0.1, 0.2], 22_050) });
+            let mut out = vec![0.0f32; 2 * 8];
+            m.mix(&mut out);
+            let left: Vec<f32> = out.iter().step_by(2).copied().collect();
+            assert_eq!(left, vec![0.1, 0.1, 0.2, 0.2, 0.0, 0.0, 0.0, 0.0]);
+            assert_eq!(m.voices.len(), 1);
+            assert_eq!(m.voices[0].pos, 2.0);
+            Arc::make_mut(&mut m.voices[0].samples).push(0.3);
+            m.voices[0].open = false;
+            let mut out = vec![0.0f32; 2 * 4];
+            m.mix(&mut out);
+            assert_eq!(&out[..4], &[0.3; 4]);
+            assert!(m.voices.is_empty());
+        }
     }
 
     #[test]
