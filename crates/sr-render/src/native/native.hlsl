@@ -24,6 +24,7 @@ cbuffer ViewCb : register(b0)
 #define V_BACKING 4
 #define V_DYN_FADES 8
 #define V_LINEAR  16     // Filter::Bilinear (shade-table texels are filtered in the shader)
+#define V_SHADE   64     // FrameData::shade: shade-table materials in full colour (ShadeCb)
 #define V_GAME_FILTER 32 // Filter::Game: filtered where the material asks (F_BILINEAR)
 
 // Per draw: a decal's depth pull = material pull * draw.x + draw.y (renderer.rs DRAW_*:
@@ -33,6 +34,16 @@ cbuffer ViewCb : register(b0)
 cbuffer DrawCb : register(b2)
 {
     float4 draw;
+};
+
+// sr-scene DistanceShade
+cbuffer ShadeCb : register(b4)
+{
+    float4 shade_place;     // x: cone (0..3), y: the scene's units per unit, z: roundness, w: limit
+    float4 shade_lights;
+    float4 shade_gain;      // xy: gain = x - y * level
+    float4 shade_far;       // rgb
+    float4 shade_curve[128];
 };
 
 struct Xform
@@ -152,6 +163,7 @@ struct PsIn
     // earlier step, there at the later one, -); t < 0: none
     nointerpolation uint slice0 : PREVSLICE;
     nointerpolation float4 dslv : DISSOLVE;
+    float  side  : TEXCOORD2;   // view x (V_SHADE)
     float2 cd    : SV_ClipDistance0;    // near, far
 };
 
@@ -228,6 +240,7 @@ PsIn vs_main(VsIn v)
     o.color = v.color;
     o.uv = v.uv;
     o.depth = z;
+    o.side = e.x;
     o.mat = v.mat;
     // animated textures: the frame from the instance's phase (or the clock) or the env phase;
     // a dissolve between two steps: the frames of both steps' phases
@@ -290,6 +303,52 @@ float4 shade_texel(int2 p, uint slice, uint row, uint4 tl, uint w, uint h)
     return float4(tex.Load(int4(idx & 63, row, s, 0)).rgb, ix.a);
 }
 
+// DistanceShade::shaded's gain (x) and whether anything is shaded (y).
+float2 shade_at(float4 color, float x, float z)
+{
+    float level;
+    if (color.g > 0.75)
+    {
+        if (shade_place.x > 2.5)
+            return float2(1.0, 0.0);
+        x /= shade_place.y;
+        z /= shade_place.y;
+        float side = 0.0, ahead = z;
+        if (shade_place.x > 1.5)
+        {
+            float2 d = float2(x - shade_lights.x, -z - shade_lights.y);
+            side = d.x * shade_lights.w + d.y * shade_lights.z;
+            ahead = -(d.y * shade_lights.w - d.x * shade_lights.z);
+        }
+        else if (shade_place.x > 0.5)
+            side = x;
+        float r = shade_place.z;
+        float v = clamp(256.0 + ahead - (sqrt(side * side + r * r) - r), 0.0, shade_place.w) / max(shade_place.w, 1.0) * 511.0;
+        // (a float for the difference: Wine's shader compiler gets a float less a uint wrong)
+        float below = min(floor(v), 510.0);
+        uint k = (uint)below;
+        level = lerp(shade_curve[k >> 2][k & 3], shade_curve[(k + 1) >> 2][(k + 1) & 3], v - below);
+    }
+    else if (color.g > 0.25)
+        return float2(1.0, 0.0);
+    else
+        level = (round(color.r * 255.0) * 256.0 + round(color.b * 255.0)) / 4095.0;
+    return float2(shade_gain.x - shade_gain.y * level, 1.0);
+}
+
+// An index texel's plain colour (the table's row 17) with that gain.
+float4 plain_texel(int2 p, uint slice, float2 g, uint4 tl, uint w, uint h)
+{
+    p = clamp(p, int2(0, 0), int2(w, h) - 1);
+    float4 ix = tex.Load(int4(p, slice, 0));
+    uint idx = (uint)round(ix.r * 255.0);
+    uint s = idx < 64 ? tl.x : idx < 128 ? tl.y : idx < 192 ? tl.z : tl.w;
+    float4 c = tex.Load(int4(idx & 63, 17, s, 0));
+    if (g.y > 0.5 && c.a > 0.5)
+        c.rgb = saturate(c.rgb * g.x + shade_far.rgb * (1.0 - g.x));
+    return float4(c.rgb, ix.a);
+}
+
 float4 ps_main(PsIn i) : SV_Target
 {
     if (i.fade < 255 && !fade_draws(i.fade, uint2(i.pos.xy)))
@@ -328,6 +387,8 @@ float4 ps_main(PsIn i) : SV_Target
                 uint v = min((uint)(i.color.r * 511.0 + 0.125), 511);
                 row = min((uint)round(tex.Load(int4(v & 63, 32 + (v >> 6), tl.x, 0)).r * 255.0), 31);
             }
+            bool full = (misc.z & V_SHADE) != 0;
+            float2 g = full ? shade_at(i.color, i.side, i.depth) : float2(1.0, 0.0);
             bool lin = (misc.z & V_LINEAR) != 0 || ((misc.z & V_GAME_FILTER) != 0 && (m.flags & F_BILINEAR) != 0);
             float2 tc = i.uv * float2(w, h);
             float4 st;
@@ -336,17 +397,20 @@ float4 ps_main(PsIn i) : SV_Target
                 float2 b = tc - 0.5;
                 int2 p0 = int2(floor(b));
                 float2 f = b - float2(p0);
-                float4 t00 = shade_texel(p0, i.slice, row, tl, w, h);
-                float4 t10 = shade_texel(p0 + int2(1, 0), i.slice, row, tl, w, h);
-                float4 t01 = shade_texel(p0 + int2(0, 1), i.slice, row, tl, w, h);
-                float4 t11 = shade_texel(p0 + int2(1, 1), i.slice, row, tl, w, h);
+                float4 t00 = full ? plain_texel(p0, i.slice, g, tl, w, h) : shade_texel(p0, i.slice, row, tl, w, h);
+                float4 t10 = full ? plain_texel(p0 + int2(1, 0), i.slice, g, tl, w, h) : shade_texel(p0 + int2(1, 0), i.slice, row, tl, w, h);
+                float4 t01 = full ? plain_texel(p0 + int2(0, 1), i.slice, g, tl, w, h) : shade_texel(p0 + int2(0, 1), i.slice, row, tl, w, h);
+                float4 t11 = full ? plain_texel(p0 + int2(1, 1), i.slice, g, tl, w, h) : shade_texel(p0 + int2(1, 1), i.slice, row, tl, w, h);
                 float4 wt = float4((1.0 - f.x) * (1.0 - f.y) * t00.a, f.x * (1.0 - f.y) * t10.a, (1.0 - f.x) * f.y * t01.a, f.x * f.y * t11.a);
                 float a = wt.x + wt.y + wt.z + wt.w;
                 float3 rgb = a > 0.0 ? (t00.rgb * wt.x + t10.rgb * wt.y + t01.rgb * wt.z + t11.rgb * wt.w) / a : t00.rgb;
                 st = float4(rgb, a);
             }
             else
-                st = shade_texel(int2(floor(tc)), i.slice, row, tl, w, h);
+                st = full ? plain_texel(int2(floor(tc)), i.slice, g, tl, w, h) : shade_texel(int2(floor(tc)), i.slice, row, tl, w, h);
+            // (a little noise, half a step of the display's 256: no bands in the darkest slopes)
+            if (g.y > 0.5)
+                st.rgb += (frac(52.9829189 * frac(dot(floor(i.pos.xy), float2(0.06711056, 0.00583715)))) - 0.5) / 255.0;
             c = float4(st.rgb, c.a * st.a);
         }
         else

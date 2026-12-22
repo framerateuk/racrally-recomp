@@ -33,7 +33,7 @@ use crate::Machine;
 use crate::cpu::HookFrame;
 use crate::hooks::HookResult;
 use crate::mem;
-use crate::native::scene::{Blend, Camera, Combine, FrameData, FrameMesh, Material, Mesh, MeshRange, Mipmaps, Projection, SceneData, TexFormat, TextureData, TextureUpdate, Vertex, View, Wrap};
+use crate::native::scene::{Blend, Camera, Combine, DistanceShade, FrameData, FrameMesh, Material, Mesh, MeshRange, Mipmaps, Projection, SceneData, TexFormat, TextureData, TextureUpdate, Vertex, View, Wrap};
 
 // link addresses
 /// The blocks in the work file: offset, length.
@@ -443,6 +443,10 @@ fn read_car(m: &Machine, car: u32, kind: u32) -> Option<(CarModel, &'static [u8]
 struct Car {
     /// Its place among the eight.
     slot: u32,
+    /// The player's, at night: a level of its own.
+    own: bool,
+    /// It has its section's shade (trees), not one by distance.
+    section_shade: bool,
     kind: u32,
     section: i32,
     /// Per part: model to world, rows of three with the place about the eye last (row vectors).
@@ -477,6 +481,8 @@ fn read_car_state(m: &Machine) -> Option<Car> {
     let tail = g(CAR_TAIL);
     Some(Car {
         slot: slot / 8,
+        own: slot / 8 == g(PLAYER) && !fog,
+        section_shade: section != 0,
         kind: g(CAR_KIND),
         section: g(CAR_SECTIONS + 4 * (slot / 8)) as i32,
         parts,
@@ -587,6 +593,10 @@ fn add_table(scene: &mut SceneData, w: u32, h: u32, pal: &[[u8; 3]; 256]) -> u32
         let mut px = vec![0u8; (4 * w * h) as usize];
         for x in 0..64 {
             px[4 * x..4 * x + 4].copy_from_slice(&rgba(pal[64 * k + x]));
+            // the colours themselves (`DistanceShade`); the first few are never shaded (`422c9`: the cars' lights)
+            let at = 4 * ((DistanceShade::PLAIN_ROW * w) as usize + x);
+            let [r, g, b, _] = rgba(pal[64 * k + x]);
+            px[at..at + 4].copy_from_slice(&[r, g, b, if 64 * k + x < 5 { 0 } else { 255 }]);
         }
         scene.textures.push(TextureData { width: w, height: h, format: TexFormat::Rgba8, pixels: px, mipmaps: Mipmaps::None, key: None });
     }
@@ -811,6 +821,78 @@ impl Shade {
     }
 }
 
+/// F12 > Graphics > "Night lighting": in full colour, without steps (else the game's 17 levels in 256 colours).
+static SMOOTH_LIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_smooth_light(on: bool) {
+    SMOOTH_LIGHT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The game's levels by distance (`SHADE_OF`, whole numbers) as a line without steps through the middle of each, a
+/// little rounded: 512 places over the limit (`DistanceShade::curve`).
+fn curve(levels: &[u8]) -> Vec<f32> {
+    let mut runs: Vec<(usize, usize, f32)> = Vec::new();
+    for (i, &l) in levels.iter().enumerate() {
+        match runs.last_mut() {
+            Some(r) if r.2 == l.min(16) as f32 => r.1 = i + 1,
+            _ => runs.push((i, i + 1, l.min(16) as f32)),
+        }
+    }
+    // (the last level where it starts: full darkness is where the game has it)
+    let last = runs.len() - 1;
+    let knots: Vec<(f32, f32)> = runs.iter().enumerate().map(|(k, r)| (if k == last && k > 0 { r.0 as f32 } else { (r.0 + r.1 - 1) as f32 / 2.0 }, r.2)).collect();
+    let line: Vec<f32> = (0..levels.len())
+        .map(|i| {
+            let x = i as f32;
+            let k = knots.partition_point(|p| p.0 <= x);
+            match (k.checked_sub(1).map(|k| knots[k]), knots.get(k)) {
+                (Some(a), Some(b)) => a.1 + (b.1 - a.1) * (x - a.0) / (b.0 - a.0),
+                (Some(a), None) => a.1,
+                (None, b) => b.map_or(0.0, |b| b.1),
+            }
+        })
+        .collect();
+    let round: Vec<f32> = runs
+        .iter()
+        .flat_map(|r| std::iter::repeat_n(((r.1 - r.0) / 2).clamp(1, 12), r.1 - r.0))
+        .enumerate()
+        .map(|(i, n)| {
+            let n = n.min(i).min(line.len() - 1 - i);
+            line[i - n..=i + n].iter().sum::<f32>() / (2 * n + 1) as f32
+        })
+        .collect();
+    (0..512)
+        .map(|k| {
+            let x = k as f32 / 511.0 * (round.len() - 1) as f32;
+            let i = (x as usize).min(round.len().saturating_sub(2));
+            let b = round.get(i + 1).copied().unwrap_or(round[i]);
+            round[i] + (b - round[i]) * (x - i as f32)
+        })
+        .collect()
+}
+
+/// The frame's shading in full colour. The game mixes its tables' colours so (`422b6`, `4272d`), then takes the nearest
+/// of its 256: night (`42240`): 1 1/2 times as bright at level 0, black at 16; fog (`42190`): an eighth of the fog's grey
+/// at level 0, all of it at 16.
+fn full_shade(fs: &FrameState) -> DistanceShade {
+    let (gain, far) = if fs.fog { ([224.0 / 256.0, 14.0 / 256.0], [168.0 / 255.0; 3]) } else { ([1.5, 24.0 / 256.0], [0.0; 3]) };
+    let base = DistanceShade { cone: 3, lights: [0.0, 0.0, 0.0, 1.0], scale: SCALE as f32, round: 0.0, limit: 1.0, curve: vec![0.0; 512], gain, far };
+    match (&fs.shade, &fs.curve) {
+        (Some(s), Some(c)) => DistanceShade {
+            cone: s.cone as u32,
+            lights: s.lights.map(|v| v as f32),
+            round: if s.cone == 0 { 0.0 } else { BEAM_ROUND },
+            limit: s.limit as f32,
+            curve: c.to_vec(),
+            ..base
+        },
+        _ => base,
+    }
+}
+
+/// How round the middle of the headlights' cone is in full colour (units; the game's has a crease there).
+const BEAM_ROUND: f32 = 4.0;
+
 /// The game's shading as the table textures take it: 17 rows of 256 colours (its darkness levels), then the ramp's
 /// 512 levels.
 fn shade_rows(m: &Machine, shade: Option<&Shade>) -> Vec<u8> {
@@ -846,6 +928,9 @@ struct FrameState {
     section: i32,
     range: i32,
     shade: Option<Shade>,
+    /// Its levels without steps (`curve`); it is the fog's.
+    curve: Option<std::sync::Arc<Vec<f32>>>,
+    fog: bool,
     /// The backdrop: its column at the view's middle, the horizon's row in the picture, its scale. None: `clear` only.
     backdrop: Option<(f64, f64, f64)>,
     clear: u32,
@@ -1023,6 +1108,8 @@ fn frame_state(m: &Machine, pal: &[[u8; 3]; 256]) -> FrameState {
         _ => None,
     };
     let (section, range) = (g(SECTION_AT) as i32, range(g(RANGE) as i32));
+    let shade = Shade::read(m);
+    let curve = shade.map(|s| std::sync::Arc::new(curve(unsafe { mem::slice(m.img.link(SHADE_OF), (s.limit as u32).clamp(1, 1023) + 1) })));
     FrameState {
         kind: g(CAMERA_KIND),
         pos: [0, 4, 8].map(|k| fx(g(VIEW_POS + k))),
@@ -1036,7 +1123,9 @@ fn frame_state(m: &Machine, pal: &[[u8; 3]; 256]) -> FrameState {
         cars: Vec::new(),
         fall: Vec::new(),
         drops: None,
-        shade: Shade::read(m),
+        shade,
+        curve,
+        fog: weather == 6,
         backdrop: plain.is_none().then(|| ((rd16(m.img.link(HEADING)) & 0x7fff) as f64 / 32.0, y0 + g(HORIZON) as i32 as f64, g(VIEW_SCALE) as f64 / 256.0)),
         clear: shown(pal[plain.unwrap_or(0)]),
     }
@@ -1177,6 +1266,8 @@ fn dot(a: &[f64; 3], b: &[f64; 3]) -> f64 {
 /// The mesh being built, in the scene's units about the camera.
 struct Builder<'a> {
     fs: &'a FrameState,
+    /// Shading in full colour.
+    full: Option<&'a DistanceShade>,
     vertices: Vec<Vertex>,
     /// Indices per material.
     lists: Vec<Vec<u32>>,
@@ -1185,13 +1276,27 @@ struct Builder<'a> {
 }
 
 impl Builder<'_> {
-    fn push(&mut self, d: [f64; 3], uv: [f32; 2], red: u8) -> u32 {
-        self.vertices.push(Vertex { pos: d.map(|v| (v * SCALE) as f32), normal: [0.0; 3], uv, color: [red, 255, 255, 255] });
+    fn push(&mut self, d: [f64; 3], uv: [f32; 2], color: [u8; 4]) -> u32 {
+        self.vertices.push(Vertex { pos: d.map(|v| (v * SCALE) as f32), normal: [0.0; 3], uv, color });
         self.vertices.len() as u32 - 1
     }
 
-    fn red(&self, d: &[f64; 3]) -> u8 {
-        self.fs.shade.map_or(255, |s| s.red(dot(&self.fs.rot[0], d), dot(&self.fs.rot[2], d)))
+    /// A corner's shade by its place.
+    fn shade(&self, d: &[f64; 3]) -> [u8; 4] {
+        match self.full {
+            Some(_) => DistanceShade::BY_PLACE,
+            None => [self.fs.shade.map_or(255, |s| s.red(dot(&self.fs.rot[0], d), dot(&self.fs.rot[2], d))), 255, 255, 255],
+        }
+    }
+
+    /// The shade at a place, for a surface all of it (a sprite, a car); `level`: the game's (`Combine::Lookup`).
+    fn shade_all(&self, d: &[f64; 3], level: Option<u8>) -> [u8; 4] {
+        match (self.full, level) {
+            (Some(f), _) if f.cone < 3 => DistanceShade::flat(f.level_at(dot(&self.fs.rot[0], d) as f32, dot(&self.fs.rot[2], d) as f32)),
+            (Some(_), _) => DistanceShade::UNSHADED,
+            (None, Some(l)) => [4 * l, 255, 255, 255],
+            (None, None) => self.shade(d),
+        }
     }
 
     fn quad(&mut self, q: &Quad, mat: u32) {
@@ -1203,8 +1308,8 @@ impl Builder<'_> {
         }
         let turn = TURNS[(q.turn & 7) as usize];
         let v: [u32; 4] = std::array::from_fn(|k| {
-            let red = self.red(&d[k]);
-            self.push(d[k], CORNERS[turn[k]], red)
+            let shade = self.shade(&d[k]);
+            self.push(d[k], CORNERS[turn[k]], shade)
         });
         let list = &mut self.lists[mat as usize];
         if seen[0] {
@@ -1216,10 +1321,10 @@ impl Builder<'_> {
     }
 
     /// Four corners facing the screen: `at` the middle of the lower edge (from the eye), sizes along the screen.
-    fn card(&mut self, at: [f64; 3], half: f64, height: f64, uv: [f32; 4], red: u8, mat: u32) {
+    fn card(&mut self, at: [f64; 3], half: f64, height: f64, uv: [f32; 4], shade: [u8; 4], mat: u32) {
         let [right, down, _] = self.fs.rot;
         let v = [(-half, -height, uv[0], uv[1]), (half, -height, uv[2], uv[1]), (half, 0.0, uv[2], uv[3]), (-half, 0.0, uv[0], uv[3])]
-            .map(|(x, y, s, t)| self.push(std::array::from_fn(|k| at[k] + right[k] * x + down[k] * y), [s, t], red));
+            .map(|(x, y, s, t)| self.push(std::array::from_fn(|k| at[k] + right[k] * x + down[k] * y), [s, t], shade));
         self.lists[mat as usize].extend([v[0], v[1], v[2], v[0], v[2], v[3]]);
     }
 
@@ -1232,8 +1337,8 @@ impl Builder<'_> {
         // nearer along the line of sight, and smaller by as much: the same picture
         let k = 1.0 - (SPRITE_PULL / z).min(0.25);
         let uv = if s.mirrored { [p.uv[2], p.uv[1], p.uv[0], p.uv[3]] } else { p.uv };
-        let red = self.red(&d);
-        self.card(d.map(|v| v * k), s.height * p.aspect * k / 2.0, s.height * k, uv, red, mat);
+        let shade = self.shade_all(&d, None);
+        self.card(d.map(|v| v * k), s.height * p.aspect * k / 2.0, s.height * k, uv, shade, mat);
     }
 
     /// The backdrop: a picture 1024 pixels round (twice), its row 280 on the horizon, turned with the view's roll about
@@ -1254,7 +1359,7 @@ impl Builder<'_> {
         };
         let u = |x: f64| ((column + x / scale) / 1024.0) as f32;
         let t = |up: f64| ((BACKDROP_ABOVE - up / scale) / BACKDROP_ROWS as f64) as f32;
-        let v = [(-HALF, 1500.0), (HALF, 1500.0), (HALF, -1500.0), (-HALF, -1500.0)].map(|(x, up)| self.push(at(x, up), [u(x), t(up)], 255));
+        let v = [(-HALF, 1500.0), (HALF, 1500.0), (HALF, -1500.0), (-HALF, -1500.0)].map(|(x, up)| self.push(at(x, up), [u(x), t(up)], [255; 4]));
         self.lists[mat as usize].extend([v[0], v[1], v[2], v[0], v[2], v[3]]);
     }
 }
@@ -1299,7 +1404,7 @@ fn puffs_and_cars(w: &mut Builder, b: &Built, cars: Vec<Vec<(u32, Vec<u32>)>>) {
                 let Some(&(_, mat, aspect)) = b.puffs.iter().find(|m| m.0 == p.id) else { continue };
                 let k = 1.0 - (SPRITE_PULL / z).min(0.25);
                 let from = w.vertices.len();
-                w.card(d.map(|v| v * k), p.height * aspect * k / 2.0, p.height * k, [0.0, 0.0, 1.0, 1.0], 255, mat);
+                w.card(d.map(|v| v * k), p.height * aspect * k / 2.0, p.height * k, [0.0, 0.0, 1.0, 1.0], [255; 4], mat);
                 w.vertices[from..].iter_mut().for_each(|v| v.color = [p.colour[0], p.colour[1], p.colour[2], 255]);
                 let drawn = std::mem::take(&mut w.lists[mat as usize]);
                 w.painted.push((mat, drawn));
@@ -1318,7 +1423,8 @@ fn fall(w: &mut Builder, b: &Built) {
             let ids = c.map(|[x, y]| {
                 let v = [f.at[0] + x * size, f.at[1] + y * size, f.at[2]];
                 let d = std::array::from_fn(|k| fs.rot[0][k] * v[0] + fs.rot[1][k] * v[1] + fs.rot[2][k] * v[2]);
-                w.push(d, [(f.colour as f32 + 0.5) / 256.0, 0.5], 4 * f.level)
+                let shade = if w.full.is_some() { DistanceShade::BY_PLACE } else { [4 * f.level, 255, 255, 255] };
+                w.push(d, [(f.colour as f32 + 0.5) / 256.0, 0.5], shade)
             });
             w.lists[b.flat as usize].extend([ids[0], ids[1], ids[2], ids[0], ids[2], ids[3]]);
         };
@@ -1352,7 +1458,7 @@ fn drops(w: &mut Builder, b: &Built) {
         let (sx, sy) = (640.0 * u, top as f64 + rows as f64 * v);
         let (x, y) = ((sx - fs.centre[0]) / fs.focal * z, (sy - fs.centre[1]) / fs.focal * z);
         let d = std::array::from_fn(|k| fs.rot[0][k] * x + fs.rot[1][k] * y + fs.rot[2][k] * z);
-        w.push(d, [u as f32, (rows as f64 * v / 480.0) as f32], 255)
+        w.push(d, [u as f32, (rows as f64 * v / 480.0) as f32], [255; 4])
     });
     w.painted.push((b.drops.0, vec![ids[0], ids[1], ids[2], ids[0], ids[2], ids[3]]));
 }
@@ -1373,14 +1479,20 @@ fn car(w: &mut Builder, b: &Built, c: &Car) {
     let z = dot(&w.fs.rot[2], &c.parts[0][3]).max(1.0);
     let near = 1.0 - (CAR_PULL / z).min(0.25);
     let nearer = 1.0 - ((CAR_PULL + WHEEL_PULL) / z).min(0.27);
+    // pictures; flat sides and shadow
+    let shade = |level: u8, section: bool| match w.full {
+        Some(_) if section || c.own && level > 0 => DistanceShade::flat(level as f32),
+        _ => w.shade_all(&c.parts[0][3], Some(level)),
+    };
+    let shades = [shade(c.levels[0], c.section_shade), shade(c.levels[1], false)];
     let mut draw = |part: usize, i: usize, k: f64| {
         if !seen(part, i) {
             return;
         }
         let q = &model.parts[part][i];
-        let (mat, level) = match q.paint {
-            Paint::Page(page, _) => (model.pages[page.min(2) as usize], c.levels[0]),
-            _ => (b.flat, c.levels[1]),
+        let (mat, shade) = match q.paint {
+            Paint::Page(page, _) => (model.pages[page.min(2) as usize], shades[0]),
+            _ => (b.flat, shades[1]),
         };
         // a side with its lights on: another place in page 2
         let lit = c.lights.iter().zip(&model.lights).filter(|l| part == 0 && *l.0).filter_map(|l| l.1.iter().find(|s| s.0 == i)).next_back();
@@ -1396,7 +1508,7 @@ fn car(w: &mut Builder, b: &Built, c: &Car) {
                     Paint::Flat(colour) => [(colour as f32 + 0.5) / 256.0, 0.5],
                     Paint::Shadow => [(c.shadow as f32 + 0.5) / 256.0, 0.5],
                 };
-                w.push(place(&c.parts[part], &q.corners[n]).map(|v| v * k), uv, 4 * level)
+                w.push(place(&c.parts[part], &q.corners[n]).map(|v| v * k), uv, shade)
             })
             .collect();
         let list = &mut w.lists[mat as usize];
@@ -1412,8 +1524,8 @@ fn car(w: &mut Builder, b: &Built, c: &Car) {
     }
 }
 
-fn world_mesh(b: &Built, fs: &FrameState) -> FrameMesh {
-    let mut w = Builder { fs, vertices: Vec::with_capacity(8192), lists: vec![Vec::new(); b.scene.materials.len()], painted: Vec::new() };
+fn world_mesh(b: &Built, fs: &FrameState, full: Option<&DistanceShade>) -> FrameMesh {
+    let mut w = Builder { fs, full, vertices: Vec::with_capacity(8192), lists: vec![Vec::new(); b.scene.materials.len()], painted: Vec::new() };
     if let (Some(bd), Some(mat)) = (fs.backdrop, b.backdrop) {
         w.backdrop(bd, mat);
     }
@@ -1464,7 +1576,8 @@ fn frame_data(b: &Built, fs: &FrameState) -> FrameData {
     };
     let c = fs.clear;
     let view = View { camera, viewport: fs.rect, mirror: false, clear: Some([(c >> 16) as u8, (c >> 8) as u8, c as u8, 255]), fog: None, sky: None };
-    FrameData { views: vec![view], meshes: vec![world_mesh(b, fs)], ..Default::default() }
+    let full = SMOOTH_LIGHT.load(std::sync::atomic::Ordering::Relaxed).then(|| std::sync::Arc::new(full_shade(fs)));
+    FrameData { views: vec![view], meshes: vec![world_mesh(b, fs, full.as_deref())], shade: full, ..Default::default() }
 }
 
 /// The shade tables' new contents: the world's (`shade_rows`) for every texture size, the cars' (`car_rows`).
@@ -1596,6 +1709,10 @@ fn backdrop(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
     static LIGHTS: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     if let Some(l) = LIGHTS.get_or_init(|| std::env::var("SR_RAC_LIGHTS").ok()?.parse().ok().filter(|&l| l <= 3)) {
         unsafe { mem::wr32(m.img.link(CARS) + (rd(m.img.link(PLAYER)) << 10) + 0x1c, *l) };
+        // (its table too: the game takes it when a light breaks; not by day or in fog)
+        if rd8(m.img.link(SHADE_OF)) == 16 {
+            unsafe { std::ptr::copy(m.img.link(0xf7904 + (*l << 10)) as *const u8, m.img.link(SHADE_OF) as *mut u8, 509) };
+        }
     }
     static DENSITY: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     if let Some(d) = DENSITY.get_or_init(|| std::env::var("SR_RAC_FALL").ok()?.parse().ok()) {
@@ -1777,7 +1894,7 @@ fn view_done(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
         }
         if n.frames % 300 == 1 {
             let read = t.elapsed();
-            let mesh = world_mesh(b, &fs).mesh;
+            let mesh = world_mesh(b, &fs, None).mesh;
             crate::debug!(
                 "rac native: frame {}: section {}, {} triangles in {} ranges, read in {:.2} ms, made in {:.2} ms",
                 n.frames,
@@ -1943,7 +2060,7 @@ pub fn present() {
     let mut view = fd.views[0].clone();
     view.camera.proj.center[0] += wide as f32;
     let across = w as usize + 2 * wide;
-    let all = super::hioctane_scene::cpu_render(&b.scene, &fd.meshes, &view, across, h as usize);
+    let all = super::hioctane_scene::cpu_render(&b.scene, &fd.meshes, &view, fd.shade.as_deref(), across, h as usize);
     let scene: Vec<u32> = all.chunks_exact(across).flat_map(|r| &r[wide..wide + w as usize]).copied().collect();
     let dac = crate::vga::palette();
     let game: Vec<u32> = px.iter().map(|&i| shown(dac[i as usize].map(|v| v << 2))).collect();
@@ -2126,10 +2243,12 @@ mod tests {
             section: 5,
             range: 40,
             shade: None,
+            curve: None,
+            fog: false,
             backdrop: Some(((1023.0 + age).rem_euclid(1024.0), 180.0 + age, 1.0)),
             clear: 0,
             // the car keeps ten ahead of the eye and drifts sideways
-            cars: vec![Car { slot: 3, kind: 1, section: 5, parts: [[one[0], one[1], one[2], [x, 1.0, 10.0]]; 6], levels: [0; 2], lights: [false; 3], shadow: 4 }],
+            cars: vec![Car { slot: 3, own: false, section_shade: false, kind: 1, section: 5, parts: [[one[0], one[1], one[2], [x, 1.0, 10.0]]; 6], levels: [0; 2], lights: [false; 3], shadow: 4 }],
             puffs: vec![Puff { slot: 7, age, at: [0.0, 1.0, 5.0 + age], height: age, id: 1, colour: DUST, section: 5, smoke: false }],
             fall: vec![
                 Flake { id: 1, at: view([0.0, -age, 20.0]), row: 20.0, snow: true, colour: 1, level: 0 },
@@ -2208,5 +2327,53 @@ mod tests {
             let settled = &moves[moves.len() / 4..];
             assert!(!settled.is_empty() && settled.iter().all(|m| (m - 1.0).abs() < 0.01), "{hz} Hz: {:?}", settled.iter().fold((9.0f64, 0.0f64), |a, &m| (a.0.min(m), a.1.max(m))));
         }
+    }
+
+    /// The game's levels at night with both headlights (`[f7904]` + C00h), 0..=508.
+    fn night() -> Vec<u8> {
+        let runs = [(0, 16), (1, 15), (224, 14), (240, 13), (248, 12), (252, 11), (254, 10), (256, 8), (257, 6), (258, 4), (259, 2), (260, 0), (264, 1), (272, 2), (276, 3), (280, 4), (284, 5), (288, 6), (296, 7), (304, 8), (312, 9), (320, 10), (328, 11), (336, 12), (368, 13), (400, 14), (432, 15)];
+        (0..=508).map(|i| runs.iter().rev().find(|r| r.0 <= i).unwrap().1).collect()
+    }
+
+    #[test]
+    fn racrally_the_nights_levels_without_steps() {
+        let (game, c) = (night(), curve(&night()));
+        assert_eq!(c.len(), 512);
+        let at = |i: usize| c[(i as f32 / 508.0 * 511.0).round() as usize];
+        for i in 0..=508 {
+            // (as far from the game's as its own steps go, but for the first, the beam's near edge and its tail)
+            let steep = (252..=264).contains(&i);
+            assert!((at(i) - game[i] as f32).abs() <= if steep { 2.5 } else { 1.05 }, "{i}: {} for {}", at(i), game[i]);
+        }
+        assert!(at(262) < 0.8, "the beam as bright as the game's: {}", at(262));
+        // no steps: past the beam's near edge a level's change takes several units
+        assert!((270..500).all(|i| (at(i + 1) - at(i)).abs() < 0.3));
+        // fog from the start on, and one level only
+        assert!(curve(&[3; 300]).iter().all(|&l| l == 3.0));
+    }
+
+    /// (`fba10`, `fa910`: each colour mixed, then the nearest of the palette's: a stage's black to white.)
+    #[test]
+    fn racrally_full_colour_is_the_games_mix() {
+        let mut fs = step(1.0, 0.0, 2.0);
+        fs.shade = Some(Shade { limit: 508.0, cone: 1, lights: [0.0; 4] });
+        fs.curve = Some(std::sync::Arc::new(curve(&night())));
+        let d = full_shade(&fs);
+        let colour = |d: &DistanceShade, level: f32| {
+            let v = DistanceShade::flat(level);
+            d.shaded([0.4, 0.2, 0.1], false, [v[0], v[1], v[2]].map(|c| c as f32 / 255.0), 0.0, 0.0).map(|c| (c * 1000.0).round() as i32)
+        };
+        assert_eq!((colour(&d, 0.0), colour(&d, 8.0), colour(&d, 16.0)), ([600, 300, 150], [300, 150, 75], [0, 0, 0]));
+        // straight ahead 6 units: the brightest; to the side, and far off: dark; the lights of cars: as they are
+        let l = [(0.0, 6.0), (60.0, 6.0), (0.0, 250.0)].map(|(x, z)| d.level_at(x, z));
+        assert!(l[0] < 0.8 && l[1] > 14.0 && l[2] > 14.5, "{l:?}");
+        assert_eq!(d.shaded([1.0, 0.0, 0.0], true, [0.0; 3], 0.0, 0.0), [1.0, 0.0, 0.0]);
+        fs.fog = true;
+        assert_eq!(colour(&full_shade(&fs), 16.0), [659; 3]);
+        // by day nothing by its place, a car under trees still
+        (fs.fog, fs.shade) = (false, None);
+        let d = full_shade(&fs);
+        assert_eq!(d.shaded([0.4, 0.2, 0.1], false, [1.0; 3], 0.0, 0.0), [0.4, 0.2, 0.1]);
+        assert_eq!(colour(&d, 8.0), [300, 150, 75]);
     }
 }

@@ -79,6 +79,8 @@ pub struct Settings {
     pub view_distance: u32,
     /// Hi-Octane: the race HUD's outer pieces at the sides of a widescreen view (off: all in the middle).
     pub hud_spread: bool,
+    /// RAC Rally: the night's and fog's shading in full colour (`graphics.lighting`).
+    pub smooth_lighting: bool,
     pub pad: PadSettings,
     /// CRT emulation (`[crt]`): the CRT tab's options; `crt.params` holds the chosen
     /// preset's changed parameters (filled from `crt_params` when used).
@@ -126,6 +128,7 @@ impl Default for Settings {
             auto_first_gear: true,
             view_distance: 300,
             hud_spread: true,
+            smooth_lighting: true,
             pad: PadSettings::default(),
             crt: sr_crt::CrtSettings::default(),
             crt_favorites: Vec::new(),
@@ -322,6 +325,8 @@ impl Settings {
              ; Hi-Octane, in a widescreen race: spread = the HUD's outer pieces at the sides of the view;\n\
              ; centred = the whole HUD in the middle, as in 1995\n\
              hud = {}\n\
+             ; RAC Rally, night stages and fog: smooth = the game's light in full colour; original = in its 17 steps\n\
+             lighting = {}\n\
              ; on: overlapping surfaces are resolved per pixel (depth buffer); off: the game's own\n\
              ; polygon sorting decides what is in front (as in 1997, with its occasional errors)\n\
              depth_buffer = {}\n\
@@ -417,6 +422,7 @@ impl Settings {
             self.fps_cap,
             self.view_distance,
             if self.hud_spread { "spread" } else { "centred" },
+            if self.smooth_lighting { "smooth" } else { "original" },
             on_off(self.depth_buffer),
             on_off(self.show_fps),
             if self.max_detail { "maximum" } else { "original" },
@@ -564,6 +570,13 @@ impl Settings {
                 "graphics.depth_buffer" => flag().map(|b| s.depth_buffer = b).is_some(),
                 "gameplay.simulation_rate" => num(20.0, 60.0).map(|x| s.simulation_rate = x as u32).is_some(),
                 "graphics.view_distance" => num(100.0, 300.0).map(|x| s.view_distance = x as u32).is_some(),
+                "graphics.lighting" => match v.to_ascii_lowercase().as_str() {
+                    "smooth" => Some(true),
+                    "original" => Some(false),
+                    _ => None,
+                }
+                .map(|b| s.smooth_lighting = b)
+                .is_some(),
                 "graphics.hud" => match v.to_ascii_lowercase().as_str() {
                     "spread" => Some(true),
                     "centred" | "centered" | "original" => Some(false),
@@ -892,6 +905,10 @@ mod tests {
         assert!(Settings::default().hud_spread && Settings::default().to_ini().contains("\nhud = spread\n"));
         let (s, warn) = Settings::parse("[graphics]\nhud = centred\n");
         assert!(!s.hud_spread && warn.is_empty() && s.to_ini().contains("\nhud = centred\n"));
+        // RAC Rally's night: in full colour by default
+        assert!(Settings::default().smooth_lighting && Settings::default().to_ini().contains("\nlighting = smooth\n"));
+        let (s, warn) = Settings::parse("[graphics]\nlighting = original\n");
+        assert!(!s.smooth_lighting && warn.is_empty() && s.to_ini().contains("\nlighting = original\n"));
         // camera collision: on by default, a plain on / off
         assert!(Settings::default().camera_collision && Settings::default().to_ini().contains("camera_collision = on"));
         let (s, warn) = Settings::parse("[graphics]\ncamera_collision = off\n");

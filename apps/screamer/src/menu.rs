@@ -122,7 +122,17 @@ fn build_racrally(s: &Settings, crt: &sr_crt::SharedCrt) -> Menu {
             "Graphics" => {
                 // (the options of the picture's own renderer shared with Hi-Octane; not yet its draw distance)
                 t.rows = hioctane_graphics(s);
-                t.rows.retain(|r| !matches!(r, Row::Item { item, .. } if item.id == "view_distance"));
+                for row in &mut t.rows {
+                    if matches!(row, Row::Item { item, .. } if item.id == "view_distance") {
+                        *row = top(choice(
+                            "lighting",
+                            "Night lighting",
+                            &["Original (17 steps)", "Smooth"],
+                            s.smooth_lighting as usize,
+                            "Night and fog, Claude Renderer. Smooth: the same light in full colour, without bands or hard edges.",
+                        ));
+                    }
+                }
                 for row in &mut t.rows {
                     if matches!(row, Row::Item { item, .. } if item.id == "renderer") {
                         *row = top(choice(
@@ -649,6 +659,10 @@ pub fn apply(ctx: &Context, menu: &mut Menu) {
                 s.hud_spread = index(menu, id) == 1;
                 sr_runtime::profile::hioctane_hud::set_spread(s.hud_spread);
             }
+            "lighting" => {
+                s.smooth_lighting = index(menu, id) == 1;
+                sr_runtime::profile::racrally_scene::set_smooth_light(s.smooth_lighting);
+            }
             "auto_first_gear" => {
                 s.auto_first_gear = index(menu, id) == 1;
                 sr_runtime::profile::racrally::set_auto_first(s.auto_first_gear);
@@ -716,6 +730,7 @@ mod tests {
         assert!(matches!(m.item("auto_first_gear").map(|i| &i.value), Some(Value::Choice { index: 1, .. })));
         assert!(m.item("renderer").is_some() && m.item("filter").is_some() && m.item("render_scale").is_some() && m.item("view_distance").is_none());
         assert!(matches!(m.item("frame_rate").map(|i| &i.value), Some(Value::Choice { index: 1, .. })) && m.item("fps_cap").is_some());
+        assert!(matches!(m.item("lighting").map(|i| &i.value), Some(Value::Choice { index: 1, .. })));
         assert!(matches!(m.item("hud").map(|i| &i.value), Some(Value::Choice { index: 1, .. })));
         assert!(m.item("mode").is_some() && m.item("steer_dead_zone").is_some() && m.item("autopilot").is_none() && m.item("music").is_some() && m.item("sfx").is_some());
         assert!(matches!(m.item("mixing").map(|i| &i.value), Some(Value::Choice { options, .. }) if options[0].contains("22 kHz")));

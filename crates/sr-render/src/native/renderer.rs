@@ -82,6 +82,8 @@ const V_FADES: u32 = 2;
 const V_BACKING: u32 = 4;
 const V_DYN_FADES: u32 = 8;
 const V_LINEAR: u32 = 16;
+/// `FrameData::shade`.
+const V_SHADE: u32 = 64;
 const V_GAME_FILTER: u32 = 32;
 
 /// Stencil classes the opaque pass leaves per pixel (the front-most opaque surface's):
@@ -183,6 +185,17 @@ struct ViewCb {
     fog_table: [[f32; 4]; 16],
     /// Animation clock, env phase, `V_*` flags, number of static fades given.
     misc: [u32; 4],
+}
+
+/// `DistanceShade` for the shader.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ShadeCb {
+    place: [f32; 4],
+    lights: [f32; 4],
+    gain: [f32; 4],
+    far: [f32; 4],
+    curve: [f32; 512],
 }
 
 #[repr(C)]
@@ -570,6 +583,7 @@ pub struct NativeRenderer {
     cov_view: bool,
     layout: ID3D11InputLayout,
     cb_view: ID3D11Buffer,
+    cb_shade: ID3D11Buffer,
     cb_screen: ID3D11Buffer,
     blends: HashMap<Option<(u8, u8)>, ID3D11BlendState>,
     depth_test: ID3D11DepthStencilState,
@@ -796,6 +810,7 @@ impl NativeRenderer {
                 cov_view: false,
                 layout: layout.unwrap(),
                 cb_view: cbuf(std::mem::size_of::<ViewCb>())?,
+                cb_shade: cbuf(std::mem::size_of::<ShadeCb>())?,
                 cb_screen: cbuf(std::mem::size_of::<ScreenCb>())?,
                 blends: HashMap::new(),
                 depth_test: depth(true, false)?,
@@ -1312,6 +1327,7 @@ impl NativeRenderer {
                 self.frame.clock,
                 self.frame.env_phase,
                 if view.mirror { V_MIRROR } else { 0 }
+                    | if frame.shade.is_some() { V_SHADE } else { 0 }
                     | if self.frame.fades > 0 { V_FADES } else { 0 }
                     | if self.frame.dyn_fades { V_DYN_FADES } else { 0 }
                     | match filter {
@@ -1552,6 +1568,18 @@ impl NativeRenderer {
             ctx.Map(&self.cb_view, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m)).map_err(err)?;
             std::ptr::copy_nonoverlapping(&cb as *const ViewCb as *const u8, m.pData as *mut u8, std::mem::size_of::<ViewCb>());
             ctx.Unmap(&self.cb_view, 0);
+            if let Some(s) = &frame.shade {
+                let sh = ShadeCb {
+                    place: [s.cone as f32, s.scale, s.round, s.limit],
+                    lights: s.lights,
+                    gain: [s.gain[0], s.gain[1], 0.0, 0.0],
+                    far: [s.far[0], s.far[1], s.far[2], 0.0],
+                    curve: std::array::from_fn(|i| s.curve.get(i).copied().unwrap_or(0.0)),
+                };
+                ctx.Map(&self.cb_shade, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m)).map_err(err)?;
+                std::ptr::copy_nonoverlapping(&sh as *const ShadeCb as *const u8, m.pData as *mut u8, std::mem::size_of::<ShadeCb>());
+                ctx.Unmap(&self.cb_shade, 0);
+            }
         }
         self.bind_world(sc);
         let mirror = view.mirror;
@@ -1730,6 +1758,7 @@ impl NativeRenderer {
             let cbs = [Some(self.cb_view.clone())];
             ctx.VSSetConstantBuffers(0, Some(&cbs));
             ctx.PSSetConstantBuffers(0, Some(&cbs));
+            ctx.PSSetConstantBuffers(4, Some(&[Some(self.cb_shade.clone())]));
             ctx.VSSetShaderResources(
                 0,
                 Some(&[

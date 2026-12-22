@@ -1402,6 +1402,60 @@ fn ramp_finds_the_shade_table_row() {
     }
 }
 
+/// `FrameData::shade`: the renderer's colours are `DistanceShade::shaded`'s, for each kind of cone, by place and flat.
+#[test]
+fn distance_shade_in_full_colour() {
+    use crate::native::DistanceShade;
+    let h = Harness::new(64, 48);
+    let tile = TextureData { width: 64, height: 64, format: TexFormat::Intensity8, pixels: (0..64 * 64).map(|i| if i % 64 < 32 { 70 } else { 71 }).collect(), mipmaps: Mipmaps::None, key: None };
+    // row 17: the colours; index 71 is never shaded
+    let table = |k: u32| TextureData {
+        width: 64,
+        height: 64,
+        format: TexFormat::Rgba8,
+        pixels: (0..64u32 * 64).flat_map(|i| if i / 64 == 17 { [200, 100, 40, if 64 * k + i % 64 == 71 { 0 } else { 255 }] } else { [0, 0, 255, 255] }).collect(),
+        mipmaps: Mipmaps::None,
+        key: None,
+    };
+    let scene = SceneData {
+        textures: vec![table(0), table(1), table(2), table(3), tile],
+        materials: vec![Material { combine: Combine::Ramp { table: 0 }, ..Material::opaque(4) }, Material { combine: Combine::Lookup { table: 0 }, bilinear: true, ..Material::opaque(4) }],
+        ..Default::default()
+    };
+    let v = view();
+    for cone in 0..4 {
+        let shade = DistanceShade {
+            cone,
+            lights: [3.0, -2.0, 0.6, 0.8],
+            scale: 10.0,
+            round: 4.0,
+            limit: 508.0,
+            curve: (0..512).map(|i| (i as f32 - 330.0).abs() / 12.0).map(|l| l.min(16.0)).collect(),
+            gain: [1.5, 24.0 / 256.0],
+            far: [0.1, 0.2, 0.3],
+        };
+        for (mat, color) in [(0, DistanceShade::BY_PLACE), (1, DistanceShade::BY_PLACE), (0, DistanceShade::flat(5.3)), (1, DistanceShade::flat(12.9)), (0, DistanceShade::UNSHADED)] {
+            let quad = square(mat, 0.0, 0.0, 0.0, 4000.0, color);
+            let frame = FrameData {
+                views: vec![v.clone()],
+                meshes: vec![FrameMesh { origin: [0.0, 0.0, 1000.0], mesh: quad.into(), kept: None, scenery: false }],
+                shade: Some(shade.clone().into()),
+                ..Default::default()
+            };
+            h.clear([0.0; 4]);
+            h.native(&scene, &frame, 0.0);
+            let c = h.colors();
+            for (px, fixed) in [(5, false), (20, false), (44, true), (60, true)] {
+                let p = &v.camera.proj;
+                let x = ((px as f32 + 0.5) * 10.0 - p.center[0]) / p.scale[0] * 1000.0; // (640 across on 64)
+                let want = shade.shaded([200.0, 100.0, 40.0].map(|c| c / 255.0), fixed, [color[0], color[1], color[2]].map(|c| c as f32 / 255.0), x, 1000.0);
+                let got = h.color_at(&c, px, 24);
+                assert!((0..3).all(|k| (got[k] as f32 - want[k] * 255.0).abs() <= 1.6), "cone {cone}, material {mat}, {color:?}, x {px}: {got:?} for {:?}", want.map(|c| c * 255.0));
+            }
+        }
+    }
+}
+
 /// RAC Rally's cars: solid, dust in front of them by depth, then the same surface again as a blended one: exactly the solid
 /// picture, on a slope too; dust after that stays.
 #[test]

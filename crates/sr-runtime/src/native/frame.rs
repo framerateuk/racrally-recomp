@@ -873,6 +873,7 @@ fn draw_view(m: &mut Machine, cells: Option<&super::visibility::GameCells>) -> b
         }
     }
     let frame = FrameData {
+        shade: None,
         views: vec![view],
         static_fade: blinked.unwrap_or(static_fade),
         clock,

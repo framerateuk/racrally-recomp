@@ -2037,7 +2037,7 @@ pub fn present(_m: &Machine) {
     let _ = std::fs::create_dir_all(dir);
     let _ = std::fs::write(dir.join(format!("game{}.ppm", n.shown)), &game);
     let fd = frame_data(&fs, world, built.sky_texture, &dac);
-    let rgbs = cpu_render(&built.scene, &fd.meshes, &fd.views[0], w as usize, h as usize);
+    let rgbs = cpu_render(&built.scene, &fd.meshes, &fd.views[0], None, w as usize, h as usize);
     let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
     for c in rgbs {
         out.extend([(c >> 16) as u8, (c >> 8) as u8, c as u8]);
@@ -2045,7 +2045,7 @@ pub fn present(_m: &Machine) {
     let _ = std::fs::write(dir.join(format!("cpu{}.ppm", n.shown)), &out);
     if let Some((mfs, mmeshes)) = mid {
         let fd = frame_data(&mfs, mmeshes, built.sky_texture, &dac);
-        let rgbs = cpu_render(&built.scene, &fd.meshes, &fd.views[0], w as usize, h as usize);
+        let rgbs = cpu_render(&built.scene, &fd.meshes, &fd.views[0], None, w as usize, h as usize);
         let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
         for c in rgbs {
             out.extend([(c >> 16) as u8, (c >> 8) as u8, c as u8]);
@@ -2092,7 +2092,7 @@ fn clip_near(t: &[CpuVertex; 3], near: f64) -> Vec<[CpuVertex; 3]> {
 }
 
 /// The view drawn on the CPU (sky, depth-tested textured triangles with their vertex colours, fog), 0xRRGGBB.
-pub(super) fn cpu_render(sc: &SceneData, meshes: &[FrameMesh], v: &View, w: usize, h: usize) -> Vec<u32> {
+pub(super) fn cpu_render(sc: &SceneData, meshes: &[FrameMesh], v: &View, shade: Option<&crate::native::scene::DistanceShade>, w: usize, h: usize) -> Vec<u32> {
     let cam = &v.camera;
     let mut out = vec![v.clear.map_or(0, |c| (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32); w * h];
     if let Some(sky) = v.sky {
@@ -2193,6 +2193,12 @@ pub(super) fn cpu_render(sc: &SceneData, meshes: &[FrameMesh], v: &View, w: usiz
                             };
                             let c = sc.textures.get(tb + i / 64).map_or(0xff00ff, |t| texel(t, ((i % 64) as f32 + 0.5) / t.width as f32, (row as f32 + 0.5) / t.height as f32));
                             ch = [(c >> 16) & 255, (c >> 8) & 255, c & 255].map(|v| v as f32);
+                            if let (Some(d), Some(t)) = (shade, sc.textures.get(tb + i / 64)) {
+                                let at = 4 * (crate::native::scene::DistanceShade::PLAIN_ROW as usize * t.width as usize + i % 64);
+                                let plain = std::array::from_fn(|k| t.pixels[at + k] as f32 / 255.0);
+                                let ex = (px - cam.proj.center[0] as f64) / cam.proj.scale[0] as f64 * z as f64;
+                                ch = d.shaded(plain, t.pixels[at + 3] == 0, [k[0], k[1], k[2]], ex as f32, z).map(|v| (v * 255.0).round());
+                            }
                         } else if matches!(tex.format, TexFormat::Rgba8) {
                             let at = 4 * ((u * tex.height as f32) as usize * tex.width as usize + (s * tex.width as f32) as usize);
                             alpha = k[3] * tex.pixels[at + 3] as f32 / 255.0;

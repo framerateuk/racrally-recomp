@@ -860,6 +860,7 @@ fn main() -> ExitCode {
         }
         sr_runtime::pacing::set_game_hz(settings.game_speed);
     sr_runtime::profile::hioctane_scene::set_view_distance(settings.view_distance);
+    sr_runtime::profile::racrally_scene::set_smooth_light(std::env::var("SR_RAC_LIGHTING").map_or(settings.smooth_lighting, |v| v == "smooth"));
     sr_runtime::profile::hioctane_hud::set_spread(settings.hud_spread);
     sr_runtime::profile::racrally::set_auto_first(settings.auto_first_gear);
         if let Some(script) = &args.keys {
@@ -1120,6 +1121,8 @@ fn main() -> ExitCode {
     sr_runtime::pacing::set_rate(settings.simulation_rate);
     sr_runtime::pacing::set_game_hz(settings.game_speed);
     sr_runtime::profile::hioctane_scene::set_view_distance(settings.view_distance);
+    // (SR_RAC_LIGHTING=smooth / original overrides it: tests)
+    sr_runtime::profile::racrally_scene::set_smooth_light(std::env::var("SR_RAC_LIGHTING").map_or(settings.smooth_lighting, |v| v == "smooth"));
     sr_runtime::profile::hioctane_hud::set_spread(settings.hud_spread);
     sr_runtime::profile::racrally::set_auto_first(settings.auto_first_gear);
     sr_runtime::visibility::set_mode(std::env::var("SR_VISIBILITY").ok().and_then(|v| v.parse().ok()).unwrap_or(settings.visibility));

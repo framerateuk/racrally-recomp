@@ -533,6 +533,87 @@ pub struct FrameData {
     /// textures are kept; a texture made for this (sprites met during a race) avoids uploading
     /// the scene again.
     pub texture_updates: Vec<TextureUpdate>,
+    /// The shade-table materials ([`Combine::Lookup`], [`Combine::Ramp`]) shaded in full colour, not through their
+    /// table's rows. None: through the rows.
+    pub shade: Option<std::sync::Arc<DistanceShade>>,
+}
+
+/// A software renderer's shading by distance worked out per pixel and in full colour (RAC Rally's night and fog): the
+/// index texel's plain colour (the table textures' row [`DistanceShade::PLAIN_ROW`]; alpha 0 there: a colour that is
+/// never shaded) x the level's gain, the rest `far`.
+///
+/// The level (0 the brightest, 16 the darkest) is by the vertex colour: green 255: `level_at` the pixel's place in the
+/// view; green 0: red and blue are the high and low byte of level x 4095; green 128: not shaded.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DistanceShade {
+    /// 0: by the depth only (fog); 1: the depth less the way aside in the view; 2: the same from the lights' place in the
+    /// view (x, z backward) turned by an angle (its sine, cosine); 3: nothing by its place is shaded.
+    pub cone: u32,
+    pub lights: [f32; 4],
+    /// The scene's units per unit of `curve`.
+    pub scale: f32,
+    /// How round the cone's middle is (units; 0: a crease).
+    pub round: f32,
+    /// Levels over 0..=`limit`: `curve[i]` at `i / 511 x limit`.
+    pub limit: f32,
+    pub curve: Vec<f32>,
+    /// gain = `gain[0] - gain[1] x level`.
+    pub gain: [f32; 2],
+    /// Red, green, blue, 0..1.
+    pub far: [f32; 3],
+}
+
+impl DistanceShade {
+    /// The table textures' row with the colours themselves.
+    pub const PLAIN_ROW: u32 = 17;
+
+    /// How far along the curve a point of the view is (x right, z forward, in the curve's units).
+    pub fn along(&self, x: f32, z: f32) -> f32 {
+        let (side, ahead) = match self.cone {
+            0 => (0.0, z),
+            1 => (x, z),
+            _ => {
+                let [lx, lz, s, c] = self.lights;
+                let (x, z) = (x - lx, -z - lz);
+                (x * c + z * s, -(z * c - x * s))
+            }
+        };
+        (256.0 + ahead - ((side * side + self.round * self.round).sqrt() - self.round)).clamp(0.0, self.limit)
+    }
+
+    /// The level there.
+    pub fn level_at(&self, x: f32, z: f32) -> f32 {
+        let i = self.along(x, z) / self.limit.max(1.0) * 511.0;
+        let k = (i as usize).min(510);
+        self.curve[k] + (self.curve[k + 1] - self.curve[k]) * (i - k as f32)
+    }
+
+    /// The vertex colour of a surface all of one level.
+    pub fn flat(level: f32) -> [u8; 4] {
+        let v = (level.clamp(0.0, 16.0) * 4095.0).round() as u32;
+        [(v >> 8) as u8, 0, v as u8, 255]
+    }
+
+    /// The vertex colours of a surface shaded by its place, and of one not shaded.
+    pub const BY_PLACE: [u8; 4] = [255, 255, 255, 255];
+    pub const UNSHADED: [u8; 4] = [0, 128, 0, 255];
+
+    /// The colour (0..1) at a pixel: `color` the vertex colour there (0..1), x and z its place in the view (scene units).
+    pub fn shaded(&self, plain: [f32; 3], fixed: bool, color: [f32; 3], x: f32, z: f32) -> [f32; 3] {
+        let level = if color[1] > 0.75 {
+            if self.cone == 3 { return plain }
+            self.level_at(x / self.scale, z / self.scale)
+        } else if color[1] > 0.25 {
+            return plain;
+        } else {
+            ((color[0] * 255.0).round() * 256.0 + (color[2] * 255.0).round()) / 4095.0
+        };
+        if fixed {
+            return plain;
+        }
+        let g = self.gain[0] - self.gain[1] * level;
+        std::array::from_fn(|k| (plain[k] * g + self.far[k] * (1.0 - g)).clamp(0.0, 1.0))
+    }
 }
 
 /// [`FrameData::texture_updates`]: a texture's texels replaced, all of them (`rect` None:
