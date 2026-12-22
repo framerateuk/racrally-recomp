@@ -130,7 +130,7 @@ fn build_racrally(s: &Settings, crt: &sr_crt::SharedCrt) -> Menu {
                             "Renderer",
                             &["Original (software)", "Claude Renderer"],
                             s.native_renderer as usize,
-                            "Original: the 1996 picture. Claude Renderer: road and scenery at full resolution. Applies when a stage starts.",
+                            "Original: the 1996 picture. Claude Renderer: cars and scenery at full resolution. Applies when a stage starts.",
                         ));
                     }
                 }

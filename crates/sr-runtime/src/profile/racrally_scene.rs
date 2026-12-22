@@ -1,4 +1,4 @@
-//! Stage 4: RAC Rally's road and scenery for the native renderer (`sr_scene`), read from the game's memory and its work
+//! Stage 4: RAC Rally's road, scenery and cars for the native renderer (`sr_scene`), read from the game's memory and its work
 //! file (Retrodeck `games/windows/RAC Rally Championship Recomp/PLAN.md`, "Stage 3 survey").
 //!
 //! At a stage's load the game writes its whole geometry to `C:\SR\VAR\CRSFILE1`, in blocks of 16 sections across the
@@ -10,10 +10,13 @@
 //! position `[eeb7c]`) through the matrix `[ee37c]` (row vectors), z negative forward, focal `[edfc8]` about the view's
 //! centre.
 //!
-//! What the game still draws itself (cars, tracks, smoke, dashboard) stays in its own order with the world, without a
-//! depth buffer: during the main view its world textures and sprites are swapped for copies of one index (`KEY`), its
-//! backdrop for a fill of it (`backdrop`), and the native view shows wherever the index is left (`vga::Underlay`). So a
-//! hill still hides a car behind it. Smoke is drawn by both: the game's over its own things, the native over the world. The originals are back before the mirror and the instruments (`view_done`).
+//! Cars: the game works out each car's matrices (body, shadow, wheels), then its drawing is passed over (`car_shadow`,
+//! `car_body`) and the same matrices place the car's model in the mesh.
+//!
+//! What the game still draws itself in the main view (rain and snow, dashboard) lies over the native view: during it the
+//! game's world textures and sprites are swapped for copies of one index (`KEY`), its backdrop for a fill of it
+//! (`backdrop`), and the native view shows wherever the index is left (`vga::Underlay`). The originals are back before the
+//! mirror and the instruments (`view_done`).
 //!
 //! `SR_RAC_NATIVE=0`: off. `SR_RAC_CPU=DIR,FRAME[,FRAME...]` (diagnostics, headless): at those drawn frames the game's
 //! picture (`gameN.ppm`), the scene drawn on the CPU with the same view (`cpuN.ppm`) and the two together
@@ -105,6 +108,32 @@ const NEAR: f64 = 1.0 / 16.0;
 const SPRITE_PULL: f64 = 3.0;
 /// The backdrop's depth (units), behind everything.
 const FAR: f64 = 60_000.0;
+/// How much nearer than the ground a car and its shadow are drawn, and a wheel's face than the body.
+const CAR_PULL: f64 = 1.5;
+const WHEEL_PULL: f64 = 0.4;
+/// The drawing of one car (`412b3`): its matrices are ready where the shadow's part (`37745`) starts; the body and
+/// wheels' is `37812`.
+const CAR_SHADOW: u32 = 0x37745;
+const CAR_SHADOW_RET: u32 = 0x37775;
+const CAR_BODY: u32 = 0x37812;
+const CAR_BODY_RET: u32 = 0x379b0;
+/// The car being drawn: its number x 8, type, tail lights (1 = brakes, 2 = on), headlights, darkness, its section's.
+const CAR_SLOT: u32 = 0x100c9c;
+const CAR_KIND: u32 = 0x100960;
+const CAR_TAIL: u32 = 0x1009b0;
+const CAR_HEAD: u32 = 0x1009b4;
+const CAR_LEVEL: u32 = 0xee98c;
+const SECTION_SHADE: u32 = 0x1028ca;
+/// Per slot (a car's 8 to 13: body, shadow, wheels): model, matrix; per matrix: the turn, the place.
+const CAR_MODELS: u32 = 0x100d60;
+const CAR_MATRICES: u32 = 0x100e80;
+const MODEL_TURNS: u32 = 0xee5bc;
+const MODEL_PLACES: u32 = 0xee5d8;
+/// Per car its type; per type: the pages, the pictures with lights on, the body's sides next to the wheels.
+const CAR_TYPES: u32 = 0x100a5c;
+const CAR_PAGES: u32 = 0x8bd9c;
+const CAR_LIGHTS: [u32; 3] = [0x100632, 0x10064a, 0x100662];
+const CAR_PANELS: [u32; 2] = [0xff95a, 0xff972];
 const BACKDROP_ROWS: u32 = 380;
 const BACKDROP_ABOVE: f64 = 280.0;
 const ATLAS_W: u32 = 1024;
@@ -141,6 +170,8 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
     m.install_observer("rac native: a stage starts", STAGE_START, stage_start)?;
     m.install_observer("rac native: backdrop (the key under the native view)", BACKDROP_AT, backdrop)?;
     m.install_observer("rac native: a quad in the dark", DARK_QUAD, dark_quad)?;
+    m.install_observer("rac native: a car's shadow", CAR_SHADOW, car_shadow)?;
+    m.install_observer("rac native: a car's body and wheels", CAR_BODY, car_body)?;
     m.install_observer("rac native: main view drawn", VIEW_DONE, view_done)?;
     if std::env::var_os("SR_RAC_WEATHER").is_some() {
         m.install_observer("rac native: weather (SR_RAC_WEATHER)", WEATHER_SET, weather)?;
@@ -254,6 +285,162 @@ fn read_stage(m: &Machine) -> Result<Vec<Section>, String> {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// The cars
+
+/// What a car's side is drawn with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Paint {
+    /// One of the type's pages, and the side's corner in it.
+    Page(u8, [u8; 2]),
+    Flat(u8),
+    Shadow,
+}
+
+#[derive(Clone, Debug)]
+struct CarQuad {
+    corners: Vec<[f64; 3]>,
+    normal: [f64; 3],
+    /// Texels in the page.
+    uv: Vec<[f64; 2]>,
+    paint: Paint,
+}
+
+/// A type of car: its parts as the game's slots have them (body, shadow, four wheels).
+#[derive(Clone, Debug, Default)]
+struct CarModel {
+    parts: [Vec<CarQuad>; 6],
+    /// Sides with their lights on: (side, the corner of its other picture in page 2): the brakes, the tail lights in the
+    /// dark, the headlights.
+    lights: [Vec<(usize, [u8; 2])>; 3],
+    /// The body's sides that must be seen for the wheels' faces to be (the first two wheels, the others).
+    panels: [usize; 2],
+    /// The wheels' side that lies in the body, and the face.
+    wheel: [usize; 2],
+    /// Materials of the pages.
+    pages: [u32; 3],
+}
+
+/// The uv (in 256ths of the axes) of a point of the plane through `axes` (corner, u end, v end).
+fn on_axes(p: &[f64; 3], axes: &[[f64; 3]; 3]) -> [f64; 2] {
+    let d = |a: &[f64; 3]| std::array::from_fn::<f64, 3, _>(|k| a[k] - axes[0][k]);
+    let (u, v, w) = (d(&axes[1]), d(&axes[2]), d(p));
+    let (uu, uv, vv, wu, wv) = (dot(&u, &u), dot(&u, &v), dot(&v, &v), dot(&w, &u), dot(&w, &v));
+    let det = uu * vv - uv * uv;
+    if det.abs() < 1e-12 { [0.0; 2] } else { [(wu * vv - wv * uv) / det * 256.0, (wv * uu - wu * uv) / det * 256.0] }
+}
+
+/// A part's sides from its model (`265fc`, `37b2a`, `37d12`): +6 / +8 the sides' offsets and their start, +0Ah the
+/// points (3 x i32), +0Eh / +10h how many. A side: corners, picture, normals, corner indices, its texture rectangle.
+/// `page`: the type's pages (for the flat colours).
+fn car_part(d: &[u8], page: &[u8]) -> Option<Vec<CarQuad>> {
+    let w = |o: usize| Some(u16::from_le_bytes(d.get(o..o + 2)?.try_into().ok()?) as usize);
+    let h = |o: usize| Some(i16::from_le_bytes(d.get(o..o + 2)?.try_into().ok()?) as f64);
+    let (table, start, points, sides, count) = (w(6)?, w(8)?, w(0xa)?, w(0xe)?, w(0x10)?);
+    let point = |i: usize| -> Option<[f64; 3]> {
+        if i >= count {
+            return None;
+        }
+        let at = points + 12 * i;
+        let f = |k: usize| Some(i32::from_le_bytes(d.get(at + 4 * k..at + 4 * k + 4)?.try_into().ok()?) as f64 / 65536.0);
+        Some([f(0)?, f(1)?, f(2)?])
+    };
+    (0..sides)
+        .map(|i| {
+            let q = start + w(table + 2 * i)?;
+            let (n, picture) = (w(q)?, w(q + 2)?);
+            if !(3..=16).contains(&n) {
+                return None;
+            }
+            let corners = (0..n).map(|k| point(w(q + 18 + 2 * k)?)).collect::<Option<Vec<_>>>()?;
+            let rect = d.get(q + 18 + 2 * n..q + 22 + 2 * n)?;
+            let paint = match picture & 0xf00 {
+                0x200 => Paint::Shadow,
+                0x300 => Paint::Flat(*page.get((picture & 3) << 16 | (rect[1] as usize) << 8 | (rect[0].wrapping_add(1)) as usize)?),
+                _ => Paint::Page((picture & 3) as u8, [rect[0], rect[1]]),
+            };
+            let uv = if let Paint::Page(..) = paint {
+                let axes = [point(w(q + 6)?)?, point(w(q + 8)?)?, point(w(q + 0xa)?)?];
+                corners.iter().map(|p| on_axes(p, &axes)).collect()
+            } else {
+                Vec::new()
+            };
+            Some(CarQuad { corners, normal: [h(q + 0xc)?, h(q + 0xe)?, h(q + 0x10)?], uv, paint })
+        })
+        .collect()
+}
+
+/// The model of car `car`'s type (its pages' materials still to come), and its pages.
+fn read_car(m: &Machine, car: u32, kind: u32) -> Option<(CarModel, &'static [u8])> {
+    let g = |a: u32| rd(m.img.link(a));
+    let at = g(CAR_PAGES + 4 * kind);
+    if !mem::readable(at, 3 << 16) {
+        return None;
+    }
+    let pages = unsafe { mem::slice(at, 3 << 16) };
+    let mut c = CarModel { wheel: if kind == 3 { [0, 1] } else { [1, 0] }, ..Default::default() };
+    for (k, part) in c.parts.iter_mut().enumerate() {
+        let model = g(CAR_MODELS + 4 * (8 * car + 8 + k as u32));
+        let len = (0..16).map(|k| 0x10000 >> k).find(|&n| mem::readable(model, n))?;
+        *part = car_part(unsafe { mem::slice(model, len) }, pages)?;
+    }
+    if c.parts[1].is_empty() || c.parts[2..].iter().any(|p| p.len() < 2) {
+        return None;
+    }
+    for (list, at) in c.lights.iter_mut().zip(CAR_LIGHTS) {
+        let mut at = g(at + 4 * kind);
+        while list.len() < 64 && mem::readable(at, 12) && rd(at) != 0 {
+            list.push((rd(at) as usize, [rd8(at + 4) as u8, rd8(at + 8) as u8]));
+            at += 12;
+        }
+    }
+    c.panels = CAR_PANELS.map(|a| g(a + 4 * kind) as usize);
+    Some((c, pages))
+}
+
+/// A car as the game is about to draw it.
+#[derive(Clone, Copy, Debug)]
+struct Car {
+    kind: u32,
+    /// Per part: model to world, rows of three with the place about the eye last (row vectors).
+    parts: [[[f64; 3]; 4]; 6],
+    /// The darkness table's row for its pictures, and for its flat sides and shadow.
+    levels: [u8; 2],
+    /// Which of `CarModel::lights` are on.
+    lights: [bool; 3],
+    shadow: u8,
+}
+
+/// The car `412b3` has just worked out the matrices of.
+fn read_car_state(m: &Machine) -> Option<Car> {
+    let g = |a: u32| rd(m.img.link(a));
+    let slot = g(CAR_SLOT);
+    let mut parts = [[[0.0; 3]; 4]; 6];
+    for (k, part) in parts.iter_mut().enumerate() {
+        let id = g(CAR_MATRICES + 4 * (slot + 8 + k as u32));
+        if id == 0 || id > 6 {
+            return None;
+        }
+        let (turn, place) = (g(MODEL_TURNS + 4 * id), g(MODEL_PLACES + 4 * id));
+        if !mem::readable(turn, 64) || !mem::readable(place, 64) {
+            return None;
+        }
+        *part = std::array::from_fn(|i| std::array::from_fn(|j| fx(rd(turn + 16 * i as u32 + 4 * j as u32)) + if i == 3 { fx(rd(place + 48 + 4 * j as u32)) } else { 0.0 }));
+    }
+    let shaded = g(SHADED) != 0;
+    let level = if shaded { rd8(m.img.link(CAR_LEVEL)).min(16) as u8 } else { 0 };
+    let section = g(SECTION_SHADE).min(16) as u8;
+    let fog = g(WEATHER) == 6;
+    let tail = g(CAR_TAIL);
+    Some(Car {
+        kind: g(CAR_KIND),
+        parts,
+        levels: [if section != 0 { section } else { level }, if fog && level <= 2 { 0 } else { level }],
+        lights: [tail == 1, tail == 2, g(CAR_HEAD) == 1],
+        shadow: if fog && level > 2 { 6 } else { 4 },
+    })
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // The scene: textures and materials
 
 /// A sprite's place in the atlas: its uv rectangle, its width over its height.
@@ -275,6 +462,10 @@ struct Built {
     puffs: Vec<(u32, u32, f64)>,
     /// First textures of the shade tables (four each), one table per texture size.
     tables: Vec<u32>,
+    /// The cars' types, their shade table (`Combine::Lookup`: a row is a level) and the material of a flat colour.
+    cars: Vec<(u32, CarModel)>,
+    car_table: u32,
+    flat: u32,
     pal: [[u8; 3]; 256],
     keyed: Keyed,
 }
@@ -493,7 +684,27 @@ fn build(m: &Machine) -> Result<Built, String> {
         scene.materials.push(Material { wrap: [Wrap::Clamp; 2], bilinear: true, ..Material::blended(Some(scene.textures.len() as u32 - 1), Blend::ALPHA) });
     }
     let tables = tables.iter().map(|t| t.1).collect();
-    Ok(Built { sections, scene, mats, backdrop, sprites, sprite_mat, puffs, tables, pal, keyed })
+
+    // the cars: 256 x 256 pages, and a texture whose column is the colour for the flat sides
+    let car_table = add_table(&mut scene, 256, 256, &pal);
+    let combine = Combine::Lookup { table: car_table };
+    let mut page = |px: Vec<u8>, bilinear: bool| {
+        scene.textures.push(index_texture(256, 256, px));
+        scene.materials.push(Material { wrap: [Wrap::Clamp; 2], combine, bilinear, ..Material::opaque(scene.textures.len() as u32 - 1) });
+        scene.materials.len() as u32 - 1
+    };
+    let flat = page((0..=0xffffu32).map(|i| i as u8).collect(), false);
+    let mut cars: Vec<(u32, CarModel)> = Vec::new();
+    for car in 0..8 {
+        let kind = rd(l(CAR_TYPES) + 4 * car);
+        if kind > 5 || cars.iter().any(|c| c.0 == kind) {
+            continue;
+        }
+        let (mut c, px) = read_car(m, car, kind).ok_or(format!("car {car} (type {kind}) not understood"))?;
+        c.pages = std::array::from_fn(|k| page(px[k << 16..(k + 1) << 16].to_vec(), true));
+        cars.push((kind, c));
+    }
+    Ok(Built { sections, scene, mats, backdrop, sprites, sprite_mat, puffs, tables, cars, car_table, flat, pal, keyed })
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -554,6 +765,13 @@ fn shade_rows(m: &Machine, shade: Option<&Shade>) -> Vec<u8> {
     v
 }
 
+/// The cars' (`Combine::Lookup`): the levels' rows as the game has them, the first the colours themselves.
+fn car_rows(m: &Machine) -> Vec<u8> {
+    let mut v = unsafe { mem::slice(m.img.link(SHADES), SHADES_LEN) }.to_vec();
+    v[..256].iter_mut().enumerate().for_each(|(i, c)| *c = i as u8);
+    v
+}
+
 #[derive(Clone, Debug)]
 struct FrameState {
     pos: [f64; 3],
@@ -570,6 +788,7 @@ struct FrameState {
     backdrop: Option<(f64, f64, f64)>,
     clear: u32,
     puffs: Vec<Puff>,
+    cars: Vec<Car>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -627,6 +846,7 @@ fn frame_state(m: &Machine, pal: &[[u8; 3]; 256]) -> FrameState {
         section,
         range,
         puffs: read_puffs(m, section, range),
+        cars: Vec::new(),
         shade: Shade::read(m),
         backdrop: plain.is_none().then(|| ((rd16(m.img.link(HEADING)) & 0x7fff) as f64 / 32.0, y0 + g(HORIZON) as i32 as f64, g(VIEW_SCALE) as f64 / 256.0)),
         clear: shown(pal[plain.unwrap_or(0)]),
@@ -747,6 +967,61 @@ fn puffs(w: &mut Builder, b: &Built) {
     }
 }
 
+/// A car: every part nearer by `CAR_PULL` along the line of sight and smaller by as much (the same picture, above the
+/// ground it stands in), the wheels' faces a little more, over the body's sides.
+fn car(w: &mut Builder, b: &Built, c: &Car) {
+    let Some((_, model)) = b.cars.iter().find(|m| m.0 == c.kind) else { return };
+    let turn = |m: &[[f64; 3]; 4], v: &[f64; 3]| std::array::from_fn::<f64, 3, _>(|k| v[0] * m[0][k] + v[1] * m[1][k] + v[2] * m[2][k]);
+    let place = |m: &[[f64; 3]; 4], v: &[f64; 3]| {
+        let d = turn(m, v);
+        std::array::from_fn::<f64, 3, _>(|k| d[k] + m[3][k])
+    };
+    let seen = |part: usize, i: usize| {
+        let (m, Some(q)) = (&c.parts[part], model.parts[part].get(i)) else { return false };
+        dot(&turn(m, &q.normal), &place(m, &q.corners[0])) <= 0.0
+    };
+    let z = dot(&w.fs.rot[2], &c.parts[0][3]).max(1.0);
+    let near = 1.0 - (CAR_PULL / z).min(0.25);
+    let nearer = 1.0 - ((CAR_PULL + WHEEL_PULL) / z).min(0.27);
+    let mut draw = |part: usize, i: usize, k: f64| {
+        if !seen(part, i) {
+            return;
+        }
+        let q = &model.parts[part][i];
+        let (mat, level) = match q.paint {
+            Paint::Page(page, _) => (model.pages[page.min(2) as usize], c.levels[0]),
+            _ => (b.flat, c.levels[1]),
+        };
+        // a side with its lights on: another place in page 2
+        let lit = c.lights.iter().zip(&model.lights).filter(|l| part == 0 && *l.0).filter_map(|l| l.1.iter().find(|s| s.0 == i)).next_back();
+        let (mat, corner) = match (q.paint, lit) {
+            (Paint::Page(..), Some(&(_, at))) => (model.pages[2], at),
+            (Paint::Page(_, at), None) => (mat, at),
+            _ => (mat, [0, 0]),
+        };
+        let ids: Vec<u32> = (0..q.corners.len())
+            .map(|n| {
+                let uv = match q.paint {
+                    Paint::Page(..) => std::array::from_fn(|a| ((corner[a] as f64 + q.uv[n][a]) / 256.0) as f32),
+                    Paint::Flat(colour) => [(colour as f32 + 0.5) / 256.0, 0.5],
+                    Paint::Shadow => [(c.shadow as f32 + 0.5) / 256.0, 0.5],
+                };
+                w.push(place(&c.parts[part], &q.corners[n]).map(|v| v * k), uv, 4 * level)
+            })
+            .collect();
+        let list = &mut w.lists[mat as usize];
+        (1..ids.len() - 1).for_each(|n| list.extend([ids[0], ids[n], ids[n + 1]]));
+    };
+    draw(1, 0, near);
+    (0..model.parts[0].len()).for_each(|i| draw(0, i, near));
+    for wheel in 0..4 {
+        draw(2 + wheel, model.wheel[0], near);
+        if seen(0, model.panels[wheel / 2]) {
+            draw(2 + wheel, model.wheel[1], nearer);
+        }
+    }
+}
+
 fn world_mesh(b: &Built, fs: &FrameState) -> FrameMesh {
     let mut w = Builder { fs, vertices: Vec::with_capacity(8192), lists: vec![Vec::new(); b.scene.materials.len()] };
     if let (Some(bd), Some(mat)) = (fs.backdrop, b.backdrop) {
@@ -766,6 +1041,7 @@ fn world_mesh(b: &Built, fs: &FrameState) -> FrameMesh {
             }
         }
     }
+    fs.cars.iter().for_each(|c| car(&mut w, b, c));
     puffs(&mut w, b);
     let mut mesh = Mesh { vertices: w.vertices, ..Default::default() };
     for (i, list) in w.lists.into_iter().enumerate().filter(|(_, l)| !l.is_empty()) {
@@ -793,14 +1069,18 @@ fn frame_data(b: &Built, fs: &FrameState) -> FrameData {
     FrameData { views: vec![view], meshes: vec![world_mesh(b, fs)], ..Default::default() }
 }
 
-/// The shade tables' new contents (`shade_rows`), for every texture size.
-fn table_updates(tables: &[u32], rows: &[u8], pal: &[[u8; 3]; 256]) -> Vec<TextureUpdate> {
-    let (levels, ramp) = rows.split_at(17 * 256);
-    let mut out = Vec::with_capacity(5 * tables.len());
-    for &t in tables {
+/// The shade tables' new contents: the world's (`shade_rows`) for every texture size, the cars' (`car_rows`).
+fn table_updates(b: &Built, rows: &[u8]) -> Vec<TextureUpdate> {
+    let (world, cars) = rows.split_at(17 * 256 + 512);
+    let mut out = Vec::with_capacity(5 * b.tables.len() + 5);
+    for (t, rows) in b.tables.iter().map(|&t| (t, world)).chain([(b.car_table, cars)]) {
+        let (levels, ramp) = rows.split_at(17 * 256);
         for k in 0..4usize {
-            let pixels = (0..17).flat_map(|r| levels[256 * r + 64 * k..][..64].iter().flat_map(|&i| rgba(pal[i as usize]))).collect();
+            let pixels = (0..17).flat_map(|r| levels[256 * r + 64 * k..][..64].iter().flat_map(|&i| rgba(b.pal[i as usize]))).collect();
             out.push(TextureUpdate { texture: t + k as u32, rect: Some([0, 0, 64, 17]), pixels });
+        }
+        if ramp.is_empty() {
+            continue;
         }
         out.push(TextureUpdate { texture: t, rect: Some([0, 32, 64, 8]), pixels: ramp.iter().flat_map(|&l| [l, l, l, 255]).collect() });
     }
@@ -828,6 +1108,8 @@ struct Native {
     /// The shade tables' rows, as last made, and whether the renderer has them.
     rows: Vec<u8>,
     rows_sent: bool,
+    /// The cars of the main view being drawn.
+    cars: Vec<Car>,
     frames: u64,
 }
 
@@ -927,8 +1209,7 @@ fn backdrop(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
                     );
                     n.built = Some(b);
                     n.number += 1;
-                    n.rows = shade_rows(mm, None);
-                    n.rows_sent = true;
+                    n.rows.clear();
                 }
                 Err(e) => {
                     crate::warn!("rac native: this stage with the original renderer: {e}");
@@ -937,6 +1218,7 @@ fn backdrop(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
                 }
             }
         }
+        n.cars.clear();
         if !fake() {
             n.swap(mm);
         }
@@ -961,6 +1243,23 @@ fn dark_quad(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
     HookResult::Resume(tramp)
 }
 
+/// A car of the main view, its matrices made: kept for the native view, and not drawn by the game.
+fn car_shadow(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
+    let mm: &Machine = m;
+    let skip = with_native(|n| {
+        if n.built.is_none() || rd(mm.img.link(IN_MIRROR)) != 0 {
+            return false;
+        }
+        n.cars.extend(read_car_state(mm));
+        n.swapped
+    });
+    HookResult::Resume(if skip { m.img.link(CAR_SHADOW_RET) } else { tramp })
+}
+
+fn car_body(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
+    HookResult::Resume(if with_native(|n| n.swapped) { m.img.link(CAR_BODY_RET) } else { tramp })
+}
+
 /// The main view is drawn: the game's own pictures back, the frame's native view made.
 fn view_done(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
     let mm: &Machine = m;
@@ -971,8 +1270,10 @@ fn view_done(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
         let Some(b) = n.built.as_ref().filter(|_| keyed || fake()) else { return };
         n.frames += 1;
         let t = std::time::Instant::now();
-        let fs = frame_state(mm, &b.pal);
-        let rows = shade_rows(mm, fs.shade.as_ref());
+        let mut fs = frame_state(mm, &b.pal);
+        fs.cars = std::mem::take(&mut n.cars);
+        let mut rows = shade_rows(mm, fs.shade.as_ref());
+        rows.extend(car_rows(mm));
         if rows != n.rows {
             (n.rows, n.rows_sent) = (rows, false);
         }
@@ -1012,7 +1313,7 @@ fn underlay(b: &mut dyn crate::glide::Backend, _size: (u32, u32), pixels: &mut [
         n.uploaded = n.number;
         n.rows_sent = false;
     }
-    fd.texture_updates = if std::mem::replace(&mut n.rows_sent, true) { Vec::new() } else { table_updates(&built.tables, &n.rows, &built.pal) };
+    fd.texture_updates = if std::mem::replace(&mut n.rows_sent, true) { Vec::new() } else { table_updates(built, &n.rows) };
     // a fade: the DAC against the stage's palette
     let sum = |p: &mut dyn Iterator<Item = u8>| p.map(|v| v as u32).sum::<u32>();
     let full = sum(&mut built.pal.iter().flatten().map(|v| v >> 2)).max(1);
@@ -1044,7 +1345,7 @@ pub fn present() {
         return;
     }
     let (Some(b), Some(fd), Some((w, h, px))) = (n.built.as_mut(), n.last.as_ref(), crate::vga::picture()) else { return };
-    for u in table_updates(&b.tables, &n.rows, &b.pal) {
+    for u in table_updates(b, &n.rows) {
         let t = &mut b.scene.textures[u.texture as usize];
         let top = u.rect.map_or(0, |r| r[1] as usize);
         for (r, row) in u.pixels.chunks_exact(4 * 64).enumerate() {
@@ -1120,6 +1421,29 @@ mod tests {
         let k = keyed_sprite(&b, 2, end);
         assert_eq!(sprite_picture(&k, 4, 2).unwrap().0, [0, KEY, 0, 0, KEY, KEY, KEY, KEY]);
         assert!(sprite_picture(&b[..15], 4, 2).is_none());
+    }
+
+    #[test]
+    fn a_car_part_is_read() {
+        // one side of four corners on x, y = 0..2, its texture axes the same corners; page 1, rectangle from (10, 20)
+        let mut d = vec![0u8; 20];
+        let mut put = |at: usize, v: &[u16]| v.iter().enumerate().for_each(|(i, v)| d[at + 2 * i..at + 2 * i + 2].copy_from_slice(&v.to_le_bytes()));
+        put(6, &[18, 20, 60]);
+        put(14, &[1, 4]);
+        put(18, &[0]);
+        for v in [4u16, 0x101, 0, 0, 1, 3, 0, 0, 5, 0, 1, 2, 3] {
+            d.extend(v.to_le_bytes());
+        }
+        d.extend([10, 20, 73, 83]);
+        d.resize(60, 0);
+        for (x, y) in [(0, 0), (2, 0), (2, 2), (0, 2)] {
+            [x << 16, y << 16, 0i32].iter().for_each(|v| d.extend(v.to_le_bytes()));
+        }
+        let page = vec![0u8; 3 << 16];
+        let q = &car_part(&d, &page).unwrap()[0];
+        assert_eq!((q.corners.len(), q.corners[2], q.normal, q.paint), (4, [2.0, 2.0, 0.0], [0.0, 0.0, 5.0], Paint::Page(1, [10, 20])));
+        assert_eq!(q.uv, [[0.0, 0.0], [256.0, 0.0], [256.0, 256.0], [0.0, 256.0]]);
+        assert!(car_part(&d[..d.len() - 4], &page).is_none());
     }
 
     #[test]
