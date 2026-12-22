@@ -99,6 +99,11 @@ pub fn take_scancodes() -> Vec<u8> {
 /// Base rate of the HMI timer: the PIT reload HMI programs for a 100 Hz event.
 pub const HMI_BASE_HZ: f64 = 1_193_182.0 / 11_931.0;
 
+thread_local! {
+    /// Cooperative delivery: the time of the last base tick issued, and the count of ticks then.
+    static COOPERATIVE: std::cell::Cell<Option<(Instant, u64)>> = const { std::cell::Cell::new(None) };
+}
+
 impl Scheduler {
     pub fn new(code_lo: u32, code_hi: u32, vif: Arc<AtomicBool>) -> Scheduler {
         const STACK: u32 = 512 << 10;
@@ -371,14 +376,20 @@ impl Scheduler {
     /// Some screens, including the original pause menu, keep swapping frames without
     /// entering the usual tick wait. Service the clock and keyboard there as well.
     pub fn cooperative_frame(&self) {
-        use std::cell::Cell;
-        thread_local! { static LAST: Cell<Option<(Instant, u64)>> = const { Cell::new(None) }; }
-        LAST.with(|last| {
-            let now = Instant::now();
+        self.cooperative_until(Instant::now());
+    }
+
+    /// The same for the ticks due by `now`, which may be a little ahead of the clock (60 fps: the game's next step is
+    /// worked out before the frames that show it). Calls for a time already served do nothing.
+    pub fn cooperative_until(&self, now: Instant) {
+        COOPERATIVE.with(|last| {
             let ticks = crate::time::virtual_ticks();
             let mut anchor = now;
             if let Some((previous, delivered)) = last.get() {
                 if ticks == delivered {
+                    if now < previous {
+                        return;
+                    }
                     let period = Duration::from_secs_f64(1.0 / self.base_hz);
                     let elapsed = now.duration_since(previous).min(Duration::from_millis(100));
                     let due = (elapsed.as_nanos() / period.as_nanos()) as u32;
@@ -390,6 +401,16 @@ impl Scheduler {
             }
             last.set(Some((anchor, crate::time::virtual_ticks())));
         });
+    }
+
+    /// The time the timer function `callback` was last due (as `cooperative_until` counts) and the time between its
+    /// calls. None: not running, or never served.
+    pub fn last_due(&self, callback: u32) -> Option<(Instant, Duration)> {
+        let (anchor, _) = COOPERATIVE.with(|l| l.get())?;
+        let s = self.shared.lock().unwrap();
+        let e = s.events.iter().find(|e| e.callback == callback && !e.internal && e.calls > 0)?;
+        let period = Duration::from_secs_f64(1.0 / self.base_hz);
+        Some((anchor.checked_sub(period * e.divisor.saturating_sub(e.countdown))?, period * e.divisor))
     }
 
     /// Deterministic mode, called on the guest thread where the game waits for timer ticks:

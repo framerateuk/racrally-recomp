@@ -47,6 +47,8 @@ const WAITS: &[(u32, &str)] = &[
 
 pub fn install(m: &mut Machine) -> Result<(), String> {
     m.core_only = true;
+    // the 60 fps setting: the native view's frames between the driving's steps (`stage_picture`)
+    crate::interp::set_enabled(m.options.interpolate);
     use super::strt3fx::{CSTART_BYTES, cstart_dos4g};
     m.install_hook_arg("cstart: DOS/4GW environment setup", 0x4e70c, CSTART_BYTES, cstart_dos4g, CSTART)?;
     if let Some(s) = m.sched.as_mut() {
@@ -290,13 +292,18 @@ fn timer_release(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
 /// The ticks and keys due are given to the game now (cooperative timer), unless this already runs inside one of the
 /// game's timer callbacks. True: called from the game's own thread of work, not from a callback.
 fn deliver(m: &Machine) -> bool {
+    deliver_until(m, Instant::now())
+}
+
+/// The ticks due by `now` (`Scheduler::cooperative_until`).
+fn deliver_until(m: &Machine, now: Instant) -> bool {
     static BUSY: AtomicBool = AtomicBool::new(false);
     if BUSY.swap(true, Relaxed) {
         return false;
     }
     if crate::time::cooperative_timer() {
         if let Some(s) = m.sched.as_ref() {
-            s.cooperative_frame();
+            s.cooperative_until(now);
         }
     }
     BUSY.store(false, Relaxed);
@@ -359,20 +366,45 @@ fn retrace_end(_: &mut Machine, _: &mut HookFrame, _: u32) -> HookResult {
 /// After the page flip's int 10h 4F07h.
 fn page_flip(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
     IN_STAGE.store(false, Relaxed);
+    super::racrally_scene::shown_all();
     show(m);
     deliver(m);
     HookResult::Resume(tramp)
 }
 
 /// A stage's picture is on the screen; back to the loop's start.
+///
+/// 60 fps: the driving goes in steps, 50 a second. The loop goes round once a step, and shows the native view at every
+/// refresh of the display until the next is due, each frame with the world as it is at that moment between the last
+/// steps (`racrally_scene::in_between`); the dials and the mirror change with the steps. The next step runs as soon as
+/// its first frame can be drawn, up to two refreshes ahead of its time (Hi-Octane's way: `hioctane::present`).
 fn stage_picture(m: &mut Machine, _: &mut HookFrame, _: u32) -> HookResult {
     IN_STAGE.store(true, Relaxed);
+    let step = last_step(m).filter(|_| crate::interp::enabled() && super::racrally_scene::smooth_active());
+    if let Some((at, period)) = step {
+        super::racrally_scene::present();
+        // (a little over: the tick is due, whatever the rounding)
+        let next = at + period + Duration::from_micros(50);
+        crate::vga::frame_until(Some(next));
+        SHOWN.with(|s| s.set(Some(Instant::now())));
+        crate::stop_point(m);
+        super::racrally_scene::shown_all();
+        std::thread::sleep(next.saturating_duration_since(Instant::now() + Duration::from_millis(40)));
+        deliver_until(m, next.max(Instant::now()));
+        return HookResult::Resume(m.img.link(0x21067));
+    }
     // without a display to wait for (headless, VSync off): not faster than 100 pictures a second
     std::thread::sleep(Duration::from_millis(10).saturating_sub(since_shown()));
     super::racrally_scene::present();
     show(m);
+    super::racrally_scene::shown_all();
     deliver(m);
     HookResult::Resume(m.img.link(0x21067))
+}
+
+/// When the driving's last step was due, and the time between steps.
+pub(super) fn last_step(m: &Machine) -> Option<(Instant, Duration)> {
+    m.sched.as_ref()?.last_due(m.img.link(0x1f59f))
 }
 
 /// The palette (`[70344]`: 768 values, the 6-bit colour in bits 10-15) to the DAC.

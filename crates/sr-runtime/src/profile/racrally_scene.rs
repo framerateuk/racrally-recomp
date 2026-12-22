@@ -441,6 +441,8 @@ fn read_car(m: &Machine, car: u32, kind: u32) -> Option<(CarModel, &'static [u8]
 /// A car as the game is about to draw it.
 #[derive(Clone, Copy, Debug)]
 struct Car {
+    /// Its place among the eight.
+    slot: u32,
     kind: u32,
     section: i32,
     /// Per part: model to world, rows of three with the place about the eye last (row vectors).
@@ -474,6 +476,7 @@ fn read_car_state(m: &Machine) -> Option<Car> {
     let fog = g(WEATHER) == 6;
     let tail = g(CAR_TAIL);
     Some(Car {
+        slot: slot / 8,
         kind: g(CAR_KIND),
         section: g(CAR_SECTIONS + 4 * (slot / 8)) as i32,
         parts,
@@ -831,6 +834,8 @@ fn car_rows(m: &Machine) -> Vec<u8> {
 
 #[derive(Clone, Debug)]
 struct FrameState {
+    /// The kind of camera (`CAMERA_KIND`; `WHITE_KIND`: nothing but white).
+    kind: u32,
     pos: [f64; 3],
     /// World to view (x right, y down, z forward), rows.
     rot: [[f64; 3]; 3],
@@ -855,6 +860,8 @@ struct FrameState {
 /// size is by the depth of the row it is of.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Flake {
+    /// Section, row and column: the same particle in the next step.
+    id: u32,
     at: [f64; 3],
     row: f64,
     snow: bool,
@@ -891,7 +898,7 @@ impl Fall {
 
     /// `41568`: over a section with these corners in the view (z forward): four rows of 64 places between its first two
     /// corners and its last two, each with a particle if its chance is within the density, falling and drifting.
-    fn section(&self, number: u32, corners: &[[f64; 3]; 4], mut put: impl FnMut([f64; 3], f64)) {
+    fn section(&self, number: u32, corners: &[[f64; 3]; 4], mut put: impl FnMut(u32, [f64; 3], f64)) {
         if self.density == 0 || corners.iter().all(|c| c[2] <= NEAR) {
             return;
         }
@@ -913,7 +920,7 @@ impl Fall {
                 // (its z is backward)
                 let at = [p[0] - lean + drift[0], p[1] - height as f64 / 65536.0, p[2] - drift[1]];
                 if at[2] > NEAR {
-                    put(at, p[2]);
+                    put(number << 8 | row << 6 | column, at, p[2]);
                 }
             }
         }
@@ -942,11 +949,12 @@ fn read_fall(m: &Machine, fs: &FrameState, sections: &[u32]) -> Vec<Flake> {
             })
         };
         let (Some(a), Some(b), Some(c), Some(d)) = (corner(0), corner(1), corner(2), corner(3)) else { continue };
-        f.section(s, &[a, b, c, d], |at, row| {
+        f.section(s, &[a, b, c, d], |id, at, row| {
             let level = fs.shade.map_or(0, |s| rd8(m.img.link(SHADE_OF) + s.steps(at[0], at[2]) as u32).min(16) as u8);
-            out.push(Flake { at, row, snow: f.snow, colour, level });
+            out.push(Flake { id, at, row, snow: f.snow, colour, level });
         });
     }
+    out.sort_unstable_by_key(|f| f.id);
     out
 }
 
@@ -964,6 +972,9 @@ fn read_drops(m: &Machine, pal: &[[u8; 3]; 256], [top, rows]: [u32; 2]) -> Optio
 
 #[derive(Clone, Copy, Debug)]
 struct Puff {
+    /// Its place among the 64, and how long it has been there.
+    slot: u32,
+    age: f64,
     at: [f64; 3],
     height: f64,
     id: u32,
@@ -993,7 +1004,7 @@ fn read_puffs(m: &Machine, section: i32, range: i32) -> Vec<Puff> {
                 (rd(k), rd(k + 4), (age + 16.0) / 16.0)
             };
             let colour = if table == m.img.link(SMOKE_TABLE) { SMOKE } else { DUST };
-            Some(Puff { at: [2, 3, 4].map(|k| fx(f(k))), height, id, colour, section: s as i32, smoke: kind == 1 })
+            Some(Puff { slot: i, age, at: [2, 3, 4].map(|k| fx(f(k))), height, id, colour, section: s as i32, smoke: kind == 1 })
         })
         .collect()
 }
@@ -1013,6 +1024,7 @@ fn frame_state(m: &Machine, pal: &[[u8; 3]; 256]) -> FrameState {
     };
     let (section, range) = (g(SECTION_AT) as i32, range(g(RANGE) as i32));
     FrameState {
+        kind: g(CAMERA_KIND),
         pos: [0, 4, 8].map(|k| fx(g(VIEW_POS + k))),
         rot,
         focal: g(FOCAL) as f64,
@@ -1034,6 +1046,128 @@ fn frame_state(m: &Machine, pal: &[[u8; 3]; 256]) -> FrameState {
 fn range(game: i32) -> i32 {
     static ENV: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
     ENV.get_or_init(|| std::env::var("SR_RAC_RANGE").ok()?.parse().ok()).unwrap_or(game).clamp(1, 1000)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 60 fps: frames between the driving's steps
+
+/// `FrameState::kind` of an all white view.
+const WHITE_KIND: u32 = u32::MAX;
+/// Further than this in one step of the driving is a jump (a car put back on the road, another roadside camera), not a
+/// move: 100 units a second is far above any car's speed.
+const JUMP: f64 = 4.0;
+/// The time between steps. The frames are at least that far behind: always between two steps, however the steps and
+/// the display's refreshes fall.
+const STEP: f64 = 0.02;
+/// Older than this the last step is a standing picture's (a pause).
+const STALE: f64 = 0.1;
+
+/// The driving's steps as the pictures showed them, each with its time; the newest last.
+type History = std::collections::VecDeque<(std::time::Instant, FrameState)>;
+
+/// The frame shown at `at`: the world then, less the steady lag, between the two steps either side of that time, and
+/// how far between. None: the newest step as it is (no other before it, a pause, a cut).
+fn in_between(history: &History, at: std::time::Instant, lag: &mut super::hioctane_scene::Lag) -> Option<(FrameState, f64)> {
+    let newest = history.back()?.0;
+    let seen = at.saturating_duration_since(newest).as_secs_f64();
+    if seen > STALE {
+        return None;
+    }
+    let w = at.checked_sub(std::time::Duration::from_secs_f64(lag.update(seen, at).max(STEP)))?;
+    let mut i = history.len() - 1;
+    while i > 1 && history[i - 1].0 > w {
+        i -= 1;
+    }
+    let (a, b) = (history.get(i.checked_sub(1)?)?, &history[i]);
+    let gap = b.0.checked_duration_since(a.0)?.as_secs_f64();
+    if !(0.001..=STALE).contains(&gap) {
+        return None;
+    }
+    let t = (w.saturating_duration_since(a.0).as_secs_f64() / gap).clamp(0.0, 1.0);
+    Some((blend(&a.1, &b.1, t, gap)?, t))
+}
+
+fn lerp<const N: usize>(a: &[f64; N], b: &[f64; N], t: f64) -> [f64; N] {
+    std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t)
+}
+
+fn apart(a: &[f64; 3], b: &[f64; 3]) -> f64 {
+    (0..3).map(|k| (b[k] - a[k]).powi(2)).sum::<f64>().sqrt()
+}
+
+/// Rows of three.
+fn turned(a: &[[f64; 3]], b: &[[f64; 3]], t: f64) -> [[f64; 3]; 3] {
+    let flat = |m: &[[f64; 3]]| std::array::from_fn::<f64, 9, _>(|k| m[k / 3][k % 3]);
+    let r = super::hioctane_scene::lerp_rot(&flat(a), &flat(b), t);
+    std::array::from_fn(|i| std::array::from_fn(|j| r[3 * i + j]))
+}
+
+/// Between step a and step b, `gap` seconds later: b's world with the camera, the backdrop, the cars, the smoke, the
+/// rain and snow moved back towards a. None: a cut (another camera, a jump, a turn of more than 60 degrees).
+fn blend(a: &FrameState, b: &FrameState, t: f64, gap: f64) -> Option<FrameState> {
+    let jump = JUMP * (gap / STEP).max(1.0);
+    let trace: f64 = a.rot.iter().zip(&b.rot).map(|(p, q)| dot(p, q)).sum();
+    if a.kind != b.kind || a.rect != b.rect || a.focal != b.focal || a.centre != b.centre || apart(&a.pos, &b.pos) > jump || trace < 2.0 {
+        return None;
+    }
+    let mut fs = b.clone();
+    fs.pos = lerp(&a.pos, &b.pos, t);
+    fs.rot = turned(&a.rot, &b.rot, t);
+    if let (Some(p), Some(q)) = (a.backdrop, b.backdrop) {
+        // (its picture is 1024 pixels round)
+        let d = q.0 - p.0;
+        let d = d - 1024.0 * (d / 1024.0).round();
+        fs.backdrop = Some((q.0 - d * (1.0 - t), p.1 + (q.1 - p.1) * t, q.2));
+    }
+    if let (Some(p), Some(q)) = (a.shade, fs.shade.as_mut()) {
+        if p.cone == q.cone {
+            q.lights = lerp(&p.lights, &q.lights, t);
+        }
+    }
+    // (their places are about the eye)
+    let world = |f: &FrameState, d: &[f64; 3]| -> [f64; 3] { std::array::from_fn(|k| f.pos[k] + d[k]) };
+    let eye = fs.pos;
+    let about = |p: [f64; 3]| -> [f64; 3] { std::array::from_fn(|k| p[k] - eye[k]) };
+    for c in &mut fs.cars {
+        let was = a.cars.iter().find(|p| p.slot == c.slot && p.kind == c.kind);
+        let was = was.filter(|p| apart(&world(a, &p.parts[0][3]), &world(b, &c.parts[0][3])) <= jump);
+        for (k, part) in c.parts.iter_mut().enumerate() {
+            let now = world(b, &part[3]);
+            let Some(p) = was.map(|p| &p.parts[k]) else {
+                part[3] = about(now);
+                continue;
+            };
+            let r = turned(&p[..3], &part[..3], t);
+            *part = [r[0], r[1], r[2], about(lerp(&world(a, &p[3]), &now, t))];
+        }
+    }
+    // smoke: a new puff waits for its step (its car is not there yet)
+    fs.puffs.retain_mut(|q| {
+        let Some(p) = a.puffs.iter().find(|p| p.slot == q.slot && p.smoke == q.smoke && p.age <= q.age && apart(&p.at, &q.at) <= jump) else {
+            return t >= 1.0;
+        };
+        q.at = lerp(&p.at, &q.at, t);
+        q.height = p.height + (q.height - p.height) * t;
+        true
+    });
+    // rain and snow: each particle found in both (sorted), but not one that has gone from the ground to the top again
+    let place = |f: &FrameState, v: &[f64; 3]| -> [f64; 3] { std::array::from_fn(|k| f.pos[k] + (0..3).map(|r| f.rot[r][k] * v[r]).sum::<f64>()) };
+    let mut old = a.fall.iter().peekable();
+    let rot = fs.rot;
+    fs.fall.retain_mut(|q| {
+        while old.next_if(|p| p.id < q.id).is_some() {}
+        let mut at = place(b, &q.at);
+        if let Some(p) = old.peek().filter(|p| p.id == q.id) {
+            let from = place(a, &p.at);
+            if apart(&from, &at) <= jump {
+                at = lerp(&from, &at, t);
+            }
+        }
+        let d = about(at);
+        q.at = rot.map(|r| dot(&r, &d));
+        q.at[2] > NEAR
+    });
+    Some(fs)
 }
 
 fn dot(a: &[f64; 3], b: &[f64; 3]) -> f64 {
@@ -1366,9 +1500,12 @@ struct Native {
     /// The world is being drawn with the keyed copies; the tables' bytes to put back.
     swapped: bool,
     saved: Vec<(u32, u8)>,
-    /// The last main view, and whether it is of the picture about to be shown.
-    last: Option<FrameData>,
+    /// The last main views (`History`), and whether the newest is of the picture about to be shown.
+    history: History,
     fresh: bool,
+    /// How far the frames are behind the driving's steps.
+    lag: super::hioctane_scene::Lag,
+    smooth: Smooth,
     /// The shade tables' rows, as last made, and whether the renderer has them.
     rows: Vec<u8>,
     rows_sent: bool,
@@ -1586,11 +1723,22 @@ fn view_done(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
     with_native(|n| {
         let keyed = n.swapped;
         n.put_back();
-        (n.last, n.fresh) = (None, false);
+        n.fresh = false;
         let g = |a: u32| rd(mm.img.link(a));
         super::racrally_hud::view((g(CAMERA_KIND) != 0 && g(VIEW_KIND) == 0).then(|| g(RACE)));
         let white = std::mem::take(&mut n.white);
-        let Some(b) = n.built.as_mut().filter(|_| keyed || white || fake()) else { return };
+        let Some(b) = n.built.as_mut().filter(|_| keyed || white || fake()) else {
+            n.history.clear();
+            return;
+        };
+        let now = super::racrally::last_step(mm).map_or_else(std::time::Instant::now, |s| s.0);
+        // (the same step again: its newer picture)
+        while n.history.back().is_some_and(|h| h.0 >= now) {
+            n.history.pop_back();
+        }
+        while n.history.len() > 3 {
+            n.history.pop_front();
+        }
         n.frames += 1;
         n.page = n.page.wrapping_add(1);
         if let Some(u) = car_page(mm, b, n.page) {
@@ -1600,9 +1748,10 @@ fn view_done(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
         let b = &*b;
         if white {
             let mut fs = frame_state(mm, &b.pal);
-            (fs.range, fs.section, fs.backdrop, fs.clear) = (0, -1, None, shown(b.pal[WHITE as usize]));
+            (fs.kind, fs.range, fs.section, fs.backdrop, fs.clear) = (WHITE_KIND, 0, -1, None, shown(b.pal[WHITE as usize]));
             fs.puffs.clear();
-            (n.last, n.fresh) = (Some(frame_data(b, &fs)), true);
+            n.history.push_back((now, fs));
+            n.fresh = true;
             return;
         }
         let t = std::time::Instant::now();
@@ -1626,19 +1775,21 @@ fn view_done(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
         if rows != n.rows {
             (n.rows, n.rows_sent) = (rows, false);
         }
-        let fd = frame_data(b, &fs);
         if n.frames % 300 == 1 {
-            let mesh = &fd.meshes[0].mesh;
+            let read = t.elapsed();
+            let mesh = world_mesh(b, &fs).mesh;
             crate::debug!(
-                "rac native: frame {}: section {}, {} triangles in {} ranges, {:.2} ms",
+                "rac native: frame {}: section {}, {} triangles in {} ranges, read in {:.2} ms, made in {:.2} ms",
                 n.frames,
                 fs.section,
                 mesh.indices.len() / 3,
                 mesh.ranges.len(),
-                t.elapsed().as_secs_f64() * 1000.0
+                read.as_secs_f64() * 1000.0,
+                (t.elapsed() - read).as_secs_f64() * 1000.0
             );
         }
-        (n.last, n.fresh) = (Some(fd), true);
+        n.history.push_back((now, fs));
+        n.fresh = true;
     });
     HookResult::Resume(tramp)
 }
@@ -1648,9 +1799,9 @@ fn underlay(b: &mut dyn crate::glide::Backend, _size: (u32, u32), pixels: &mut [
     let mut g = NATIVE.lock().unwrap();
     let n = g.as_mut()?;
     let built = n.built.as_ref()?;
-    let fd = n.last.as_mut()?;
+    let newest = n.history.back()?;
     // a picture without a new view (a pause) still shows the last one, a menu's does not
-    if !std::mem::take(&mut n.fresh) && pixels.iter().filter(|&&i| i == KEY).count() * 5 < pixels.len() {
+    if !n.fresh && pixels.iter().filter(|&&i| i == KEY).count() * 5 < pixels.len() {
         return None;
     }
     if n.uploaded != n.number {
@@ -1663,6 +1814,13 @@ fn underlay(b: &mut dyn crate::glide::Backend, _size: (u32, u32), pixels: &mut [
         n.rows_sent = false;
         n.drops.clear();
     }
+    let start = std::time::Instant::now();
+    let at = crate::vga::show_at();
+    let between = if crate::interp::enabled() { in_between(&n.history, at, &mut n.lag) } else { None };
+    if crate::interp::enabled() && n.fresh {
+        n.smooth.frame(at, newest.0, between.as_ref().map(|b| b.1));
+    }
+    let mut fd = frame_data(built, between.as_ref().map_or(&newest.1, |b| &b.0));
     fd.texture_updates = if std::mem::replace(&mut n.rows_sent, true) { Vec::new() } else { table_updates(built, &n.rows) };
     fd.texture_updates.append(&mut n.updates);
     // a fade: the DAC against the stage's palette
@@ -1672,11 +1830,73 @@ fn underlay(b: &mut dyn crate::glide::Backend, _size: (u32, u32), pixels: &mut [
     if now < full {
         crate::vga::set_dim((((full - now) as f64 / full as f64 * 255.0).round() as u32 & !7) as u8);
     }
-    if let Err(e) = b.native_frame(fd).and_then(|_| b.native_view(fd, 0).map(|_| ())) {
+    if let Err(e) = b.native_frame(&fd).and_then(|_| b.native_view(&fd, 0).map(|_| ())) {
         crate::warn!("rac native: {e}");
         return None;
     }
+    n.smooth.draw = n.smooth.draw.max(start.elapsed().as_secs_f64() * 1000.0);
     Some(KEY)
+}
+
+/// The picture about to be shown is a native view the renderer has had the scene of: the frames between the steps
+/// apply.
+pub fn smooth_active() -> bool {
+    NATIVE.lock().unwrap().as_ref().is_some_and(|n| n.fresh && !n.failed && n.built.is_some() && !n.history.is_empty())
+}
+
+/// The picture has had all its frames: what is shown next is another.
+pub fn shown_all() {
+    if let Some(n) = NATIVE.lock().unwrap().as_mut() {
+        n.fresh = false;
+    }
+}
+
+/// How smooth the frames are, in the log every ten seconds of driving.
+#[derive(Default)]
+struct Smooth {
+    since: Option<std::time::Instant>,
+    /// The last frame's time, its world's step and place after it.
+    last: Option<std::time::Instant>,
+    step: Option<std::time::Instant>,
+    frames: u32,
+    steps: u32,
+    /// Shown as the newest step stands.
+    plain: u32,
+    /// Gaps between frames of more than one and a half refreshes at 60 Hz; the longest; the longest draw (ms).
+    late: u32,
+    longest: f64,
+    draw: f64,
+}
+
+impl Smooth {
+    fn frame(&mut self, at: std::time::Instant, step: std::time::Instant, t: Option<f64>) {
+        let gap = self.last.replace(at).map_or(f64::MAX, |l| at.saturating_duration_since(l).as_secs_f64() * 1000.0);
+        if gap > 500.0 {
+            *self = Smooth { since: Some(at), last: Some(at), step: Some(step), ..Default::default() };
+            return;
+        }
+        self.frames += 1;
+        self.steps += (self.step.replace(step) != Some(step)) as u32;
+        self.plain += t.is_none() as u32;
+        self.late += (gap > 25.0) as u32;
+        self.longest = self.longest.max(gap);
+        let span = self.since.map_or(0.0, |s| at.saturating_duration_since(s).as_secs_f64());
+        if span >= 10.0 {
+            let tm = crate::vga::take_timing();
+            crate::info!(
+                "rac smooth: {:.1} frames a second from {:.1} steps, {} not between steps, {} gaps over 25 ms (longest {:.1} ms), longest draw {:.1} ms, {} refreshes of {:.2} ms missed",
+                self.frames as f64 / span,
+                self.steps as f64 / span,
+                self.plain,
+                self.late,
+                self.longest,
+                self.draw,
+                tm.missed,
+                tm.slot
+            );
+            *self = Smooth { since: Some(at), last: Some(at), step: Some(step), ..Default::default() };
+        }
+    }
 }
 
 /// `SR_RAC_CPU` (diagnostics), at every shown stage picture.
@@ -1695,7 +1915,20 @@ pub fn present() {
     if !n.fresh || !frames.contains(&number) {
         return;
     }
-    let (Some(b), Some(fd), Some((w, h, px))) = (n.built.as_mut(), n.last.as_ref(), crate::vga::picture()) else { return };
+    // `SR_RAC_HALF=0.5`: the view that far between the last two steps, not the newest
+    static HALF: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    let half = *HALF.get_or_init(|| std::env::var("SR_RAC_HALF").ok()?.parse().ok());
+    let steps = n.history.len();
+    let made = half.filter(|_| steps > 1).and_then(|t| {
+        let (a, b) = (&n.history[steps - 2], &n.history[steps - 1]);
+        let gap = (b.0 - a.0).as_secs_f64();
+        let made = blend(&a.1, &b.1, t, gap);
+        let moved = |x: &FrameState, y: &FrameState| (apart(&x.pos, &y.pos), x.cars.len(), x.puffs.len(), x.fall.len());
+        crate::info!("rac native: frame {number}: {t} between steps {:.1} ms apart: {}, moved, cars, puffs, flakes {:?}", gap * 1000.0, made.is_some(), moved(&a.1, &b.1));
+        made
+    });
+    let (Some(b), Some((_, newest)), Some((w, h, px))) = (n.built.as_mut(), n.history.back(), crate::vga::picture()) else { return };
+    let fd = frame_data(b, made.as_ref().unwrap_or(newest));
     for u in table_updates(b, &n.rows).into_iter().chain(n.updates.drain(..)) {
         let t = &mut b.scene.textures[u.texture as usize];
         let [_, top, wide, _] = u.rect.unwrap_or([0, 0, t.width, t.height]).map(|v| v as usize);
@@ -1837,7 +2070,7 @@ mod tests {
         };
         let run = |f: &Fall| {
             let mut v = Vec::new();
-            f.section(0x205, &corners, |at, row| v.push((at, row)));
+            f.section(0x205, &corners, |_, at, row| v.push((at, row)));
             v
         };
         assert!(run(&f).is_empty());
@@ -1859,7 +2092,7 @@ mod tests {
         assert!(run(&f).is_empty());
         f.density = 100;
         let mut behind = 0;
-        f.section(5, &corners.map(|c| [c[0], c[1], -c[2]]), |_, _| behind += 1);
+        f.section(5, &corners.map(|c| [c[0], c[1], -c[2]]), |_, _, _| behind += 1);
         assert_eq!(behind, 0);
     }
 
@@ -1875,5 +2108,105 @@ mod tests {
         assert!(dust(95) < when(view, 95, true, false) && dust(97) > when(view, 95, true, false));
         assert!(dust(95) < dust(105) && dust(105) < dust(96));
         assert_eq!(when(view, view, true, false), (0, 1));
+    }
+
+    /// A step of a drive straight on (z) at `x`: the camera, a car ahead of it, a puff, two flakes.
+    fn step(x: f64, turn: f64, age: f64) -> FrameState {
+        let (s, c) = turn.sin_cos();
+        let rot = [[c, 0.0, -s], [0.0, 1.0, 0.0], [s, 0.0, c]];
+        let one = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let view = |p: [f64; 3]| rot.map(|r| dot(&r, &[p[0], p[1], p[2] - x]));
+        FrameState {
+            kind: 2,
+            pos: [0.0, 0.0, x],
+            rot,
+            focal: 400.0,
+            centre: [320.0, 200.0],
+            rect: [0.0, 0.0, 640.0, 400.0],
+            section: 5,
+            range: 40,
+            shade: None,
+            backdrop: Some(((1023.0 + age).rem_euclid(1024.0), 180.0 + age, 1.0)),
+            clear: 0,
+            // the car keeps ten ahead of the eye and drifts sideways
+            cars: vec![Car { slot: 3, kind: 1, section: 5, parts: [[one[0], one[1], one[2], [x, 1.0, 10.0]]; 6], levels: [0; 2], lights: [false; 3], shadow: 4 }],
+            puffs: vec![Puff { slot: 7, age, at: [0.0, 1.0, 5.0 + age], height: age, id: 1, colour: DUST, section: 5, smoke: false }],
+            fall: vec![
+                Flake { id: 1, at: view([0.0, -age, 20.0]), row: 20.0, snow: true, colour: 1, level: 0 },
+                Flake { id: 4, at: view([1.0, if age > 2.0 { -30.0 } else { 0.0 }, 20.0]), row: 20.0, snow: true, colour: 1, level: 0 },
+            ],
+            drops: None,
+        }
+    }
+
+    fn near(a: &[f64], b: &[f64]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-3)
+    }
+
+    #[test]
+    fn racrally_a_frame_between_two_steps() {
+        let (a, b) = (step(1.0, 0.0, 2.0), step(2.0, 0.1, 3.0));
+        let m = blend(&a, &b, 0.5, 0.02).unwrap();
+        assert!(near(&m.pos, &[0.0, 0.0, 1.5]));
+        assert!(near(&m.rot[0], &step(0.0, 0.05, 0.0).rot[0]) && near(&m.rot[2], &step(0.0, 0.05, 0.0).rot[2]), "{:?}", m.rot);
+        // the car: about the new eye; the backdrop past its picture's end
+        assert!(near(&m.cars[0].parts[0][3], &[1.5, 1.0, 10.0]), "{:?}", m.cars[0].parts[0][3]);
+        assert!(near(&[m.backdrop.unwrap().0.rem_euclid(1024.0), m.backdrop.unwrap().1], &[1.5, 182.5]), "{:?}", m.backdrop);
+        assert!(near(&m.puffs[0].at, &[0.0, 1.0, 7.5]) && near(&[m.puffs[0].height], &[2.5]));
+        // a flake falls; one back at the top does not cross the view
+        let world = |f: &Flake| -> [f64; 3] { std::array::from_fn(|k| m.pos[k] + (0..3).map(|r| m.rot[r][k] * f.at[r]).sum::<f64>()) };
+        assert!(near(&world(&m.fall[0]), &[0.0, -2.5, 20.0]), "{:?}", world(&m.fall[0]));
+        assert!(near(&world(&m.fall[1]), &[1.0, -30.0, 20.0]), "{:?}", world(&m.fall[1]));
+        // the ends are the steps themselves
+        for (t, s) in [(0.0, &a), (1.0, &b)] {
+            let e = blend(&a, &b, t, 0.02).unwrap();
+            assert!(near(&e.pos, &s.pos) && near(&e.rot[0], &s.rot[0]) && near(&e.cars[0].parts[0][3], &s.cars[0].parts[0][3]) && near(&e.fall[0].at, &s.fall[0].at));
+        }
+    }
+
+    #[test]
+    fn racrally_no_frame_between_across_a_cut() {
+        let (a, b) = (step(1.0, 0.0, 2.0), step(2.0, 0.1, 3.0));
+        let but = |f: &dyn Fn(&mut FrameState)| {
+            let mut b = b.clone();
+            f(&mut b);
+            blend(&a, &b, 0.5, 0.02)
+        };
+        assert!(but(&|b| b.kind = 0).is_none() && but(&|b| b.pos[2] = 30.0).is_none() && but(&|b| b.focal = 500.0).is_none());
+        assert!(but(&|b| b.rot = step(0.0, 1.5, 0.0).rot).is_none());
+        // a puff in a place used again waits for its step; a car put elsewhere is there at once
+        assert!(but(&|b| b.puffs[0].age = 0.0).unwrap().puffs.is_empty());
+        let m = but(&|b| b.cars[0].parts.iter_mut().for_each(|p| p[3] = [50.0, 1.0, 10.0])).unwrap();
+        assert!(near(&m.cars[0].parts[0][3], &[50.0, 1.0, 10.5]));
+    }
+
+    /// 50 steps a second on displays of several rates (at 60 Hz every sixth refresh falls on a step): the world moves
+    /// on evenly.
+    #[test]
+    fn racrally_frames_move_evenly() {
+        use std::time::{Duration, Instant};
+        for hz in [60.0, 90.0, 144.0] {
+            let t0 = Instant::now();
+            let s = |t: f64| t0 + Duration::from_secs_f64(t);
+            let (mut history, mut lag) = (History::new(), super::super::hioctane_scene::Lag::default());
+            let (mut steps, mut moves, mut last) = (0, Vec::new(), None);
+            for frame in 0..(10.0 * hz) as u32 {
+                let at = 1.0 + frame as f64 / hz;
+                // the step due by the refresh after this one has run (`vga::frame_until`)
+                while 0.02 * (steps + 1) as f64 <= at - 1.0 {
+                    steps += 1;
+                    history.push_back((s(1.0 + 0.02 * steps as f64), step(0.4 * steps as f64, 0.0, steps as f64)));
+                    while history.len() > 4 {
+                        history.pop_front();
+                    }
+                }
+                let Some((f, _)) = in_between(&history, s(at), &mut lag) else { continue };
+                if let Some(l) = last.replace(f.pos[2]) {
+                    moves.push((f.pos[2] - l) * 0.05 / (1.0 / hz));
+                }
+            }
+            let settled = &moves[moves.len() / 4..];
+            assert!(!settled.is_empty() && settled.iter().all(|m| (m - 1.0).abs() < 0.01), "{hz} Hz: {:?}", settled.iter().fold((9.0f64, 0.0f64), |a, &m| (a.0.min(m), a.1.max(m))));
+        }
     }
 }

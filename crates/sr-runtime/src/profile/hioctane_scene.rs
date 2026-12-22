@@ -1542,7 +1542,7 @@ fn in_between(history: &std::collections::VecDeque<Step>, at: std::time::Instant
 /// second or two (the steps and the refreshes beat: a lag forgotten faster comes back each beat as a jump back);
 /// faster (18 ms a second) after a hitch.
 #[derive(Default)]
-struct Lag {
+pub(super) struct Lag {
     lag: f64,
     /// The most seen in this window and the last (windows of a second).
     peak: f64,
@@ -1551,7 +1551,7 @@ struct Lag {
 }
 
 impl Lag {
-    fn update(&mut self, seen: f64, at: std::time::Instant) -> f64 {
+    pub(super) fn update(&mut self, seen: f64, at: std::time::Instant) -> f64 {
         let start = *self.window.get_or_insert(at);
         if at.saturating_duration_since(start).as_secs_f64() >= 1.0 {
             (self.last_peak, self.peak, self.window) = (self.peak, 0.0, Some(at));
@@ -1649,7 +1649,7 @@ fn blend(a: &Step, b: &Step, t: f64) -> Option<(FrameState, Vec<FrameMesh>)> {
 
 /// Between two rotations (row-major): as quaternions, the short way; element by element when either is not a
 /// rotation (a mirrored one is mirrored back first).
-fn lerp_rot(a: &[f64; 9], b: &[f64; 9], t: f64) -> [f64; 9] {
+pub(super) fn lerp_rot(a: &[f64; 9], b: &[f64; 9], t: f64) -> [f64; 9] {
     let det = |m: &[f64; 9]| m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6]);
     let flip = |m: &[f64; 9]| -> [f64; 9] { std::array::from_fn(|k| if k / 3 == 1 { -m[k] } else { m[k] }) };
     if det(a) < 0.0 && det(b) < 0.0 {
