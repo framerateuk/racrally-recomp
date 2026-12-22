@@ -2059,9 +2059,10 @@ fn texel(t: &TextureData, s: f32, u: f32) -> u32 {
     let (w, h) = (t.width as i64, t.height as i64);
     let x = ((s * w as f32).floor() as i64).rem_euclid(w) as usize;
     let y = ((u * h as f32).floor() as i64).rem_euclid(h) as usize;
-    let i = t.pixels[y * w as usize + x];
+    let at = y * w as usize + x;
     match &t.format {
-        TexFormat::Indexed8 { palette } => palette[i as usize],
+        TexFormat::Indexed8 { palette } => palette[t.pixels[at] as usize],
+        TexFormat::Rgba8 => t.pixels[4 * at..4 * at + 3].iter().fold(0, |c, &v| c << 8 | v as u32),
         _ => 0xff00ff,
     }
 }
@@ -2091,7 +2092,7 @@ fn clip_near(t: &[CpuVertex; 3], near: f64) -> Vec<[CpuVertex; 3]> {
 }
 
 /// The view drawn on the CPU (sky, depth-tested textured triangles with their vertex colours, fog), 0xRRGGBB.
-fn cpu_render(sc: &SceneData, meshes: &[FrameMesh], v: &View, w: usize, h: usize) -> Vec<u32> {
+pub(super) fn cpu_render(sc: &SceneData, meshes: &[FrameMesh], v: &View, w: usize, h: usize) -> Vec<u32> {
     let cam = &v.camera;
     let mut out = vec![v.clear.map_or(0, |c| (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32); w * h];
     if let Some(sky) = v.sky {
@@ -2118,7 +2119,7 @@ fn cpu_render(sc: &SceneData, meshes: &[FrameMesh], v: &View, w: usize, h: usize
             let Some(mat) = sc.materials.get(range.material as usize) else { continue };
             let Some(tex) = mat.texture.and_then(|t| sc.textures.get(t as usize)) else { continue };
             let lookup = match mat.combine {
-                Combine::Lookup { table } => Some(table as usize),
+                Combine::Lookup { table } | Combine::Ramp { table } => Some(table as usize),
                 _ => None,
             };
             let keyed = matches!(mat.transparency, Transparency::ChromaKey { .. });
@@ -2169,7 +2170,8 @@ fn cpu_render(sc: &SceneData, meshes: &[FrameMesh], v: &View, w: usize, h: usize
                         let s = (b0 * sp[0].3 + b1 * sp[1].3 + b2 * sp[2].3) / iz;
                         let u = (b0 * sp[0].4 + b1 * sp[1].4 + b2 * sp[2].4) / iz;
                         let k: [f32; 4] = std::array::from_fn(|i| ((b0 * sp[0].5[i] + b1 * sp[1].5[i] + b2 * sp[2].5[i]) / iz) as f32);
-                        let (s, u) = (s.clamp(0.0, 0.9999) as f32, u.clamp(0.0, 0.9999) as f32);
+                        let within = |v: f64, wrap: Wrap| if lookup.is_none() && wrap == Wrap::Repeat { v.rem_euclid(1.0) as f32 } else { v.clamp(0.0, 0.9999) as f32 };
+                        let (s, u) = (within(s, mat.wrap[0]), within(u, mat.wrap[1]));
                         let mut ch: [f32; 3];
                         if let Some(tb) = lookup {
                             let ti = (u * tex.height as f32) as usize * tex.width as usize + (s * tex.width as f32) as usize;
@@ -2181,9 +2183,19 @@ fn cpu_render(sc: &SceneData, meshes: &[FrameMesh], v: &View, w: usize, h: usize
                                 continue;
                             }
                             alpha = k[3] * ta;
-                            let row = ((k[0] * 255.0 / 4.0) as usize).min(63);
+                            let row = match mat.combine {
+                                Combine::Ramp { .. } => {
+                                    let v = ((k[0] * 511.0 + 0.125) as usize).min(511);
+                                    sc.textures.get(tb).map_or(0, |t| t.pixels[4 * ((32 + v / 64) * t.width as usize + v % 64)] as usize)
+                                }
+                                _ => ((k[0] * 255.0 / 4.0) as usize).min(63),
+                            };
                             let c = sc.textures.get(tb + i / 64).map_or(0xff00ff, |t| texel(t, ((i % 64) as f32 + 0.5) / t.width as f32, (row as f32 + 0.5) / t.height as f32));
                             ch = [(c >> 16) & 255, (c >> 8) & 255, c & 255].map(|v| v as f32);
+                        } else if matches!(tex.format, TexFormat::Rgba8) {
+                            let at = 4 * ((u * tex.height as f32) as usize * tex.width as usize + (s * tex.width as f32) as usize);
+                            alpha = k[3] * tex.pixels[at + 3] as f32 / 255.0;
+                            ch = std::array::from_fn(|i| tex.pixels[at + i] as f32 * k[i]);
                         } else {
                             let c = texel(tex, s, u);
                             let t = [(c >> 16) & 255, (c >> 8) & 255, c & 255];

@@ -1,0 +1,1133 @@
+//! Stage 4: RAC Rally's road and scenery for the native renderer (`sr_scene`), read from the game's memory and its work
+//! file (Retrodeck `games/windows/RAC Rally Championship Recomp/PLAN.md`, "Stage 3 survey").
+//!
+//! At a stage's load the game writes its whole geometry to `C:\SR\VAR\CRSFILE1`, in blocks of 16 sections across the
+//! road; it keeps eight blocks in memory and draws, far to near, the quads and the sprites (trees, people) of the
+//! sections around the car. Here the file is read once per stage (`Stage`) and the sections around the view are built
+//! into one mesh at every drawn frame.
+//!
+//! Units: the game's 16.16 coordinates (x, y down, z) times `SCALE` are the scene's. The game's view is (point -
+//! position `[eeb7c]`) through the matrix `[ee37c]` (row vectors), z negative forward, focal `[edfc8]` about the view's
+//! centre.
+//!
+//! What the game still draws itself (cars, tracks, smoke, dashboard) stays in its own order with the world, without a
+//! depth buffer: during the main view its world textures and sprites are swapped for copies of one index (`KEY`), its
+//! backdrop for a fill of it (`backdrop`), and the native view shows wherever the index is left (`vga::Underlay`). So a
+//! hill still hides a car behind it. Smoke is drawn by both: the game's over its own things, the native over the world. The originals are back before the mirror and the instruments (`view_done`).
+//!
+//! `SR_RAC_NATIVE=0`: off. `SR_RAC_CPU=DIR,FRAME[,FRAME...]` (diagnostics, headless): at those drawn frames the game's
+//! picture (`gameN.ppm`), the scene drawn on the CPU with the same view (`cpuN.ppm`) and the two together
+//! (`mixN.ppm`); with `SR_RAC_NATIVE=fake` the game draws its own world, to compare. `SR_RAC_WEATHER`: `weather`.
+//! `SR_RAC_LIGHTS=0..3`: the player's headlights, 0 = both broken.
+
+use std::sync::Mutex;
+
+use crate::Machine;
+use crate::cpu::HookFrame;
+use crate::hooks::HookResult;
+use crate::mem;
+use crate::native::scene::{Blend, Camera, Combine, FrameData, FrameMesh, Material, Mesh, MeshRange, Mipmaps, Projection, SceneData, TexFormat, TextureData, TextureUpdate, Vertex, View, Wrap};
+
+// link addresses
+/// The blocks in the work file: offset, length.
+const BLOCKS: u32 = 0x99db0;
+const MAX_BLOCKS: u32 = 0x200;
+const SECTIONS: u32 = 0x1404f2;
+const WORK_FILE: &str = "C:\\SR\\VAR\\CRSFILE1";
+/// 16 bytes per texture: picture, flag, height, holes (u8), repeat shifts of u and v (u8 each).
+const TEXTURES: u32 = 0xeebc4;
+const SPRITE_SIZES: u32 = 0x1421e6;
+const SPRITES: u32 = 0xefbc4;
+/// The palette the stage fades to: blue, green, red, 0 (8 bits).
+const PALETTE: u32 = 0x9c1b0;
+const VIEW_POS: u32 = 0xeeb7c;
+const VIEW_ROT: u32 = 0xee37c;
+const HEADING: u32 = 0xeeb88;
+const FOCAL: u32 = 0xedfc8;
+const CENTRE: u32 = 0xee96c;
+const VIEW_SIZE: u32 = 0xee95c;
+const VIEW_AT: u32 = 0xedf78;
+const VIEW_BUF: u32 = 0xee89c;
+/// The scale of the view (256 = whole).
+const VIEW_SCALE: u32 = 0xedde4;
+const SECTION_AT: u32 = 0xeebc0;
+const RANGE: u32 = 0xedf6c;
+const BACKDROP: u32 = 0x8bd14;
+const HORIZON: u32 = 0xe2538;
+const WEATHER: u32 = 0x1404f6;
+/// Night or fog: distances through `SHADE_OF` (a level per unit of distance) and `SHADES` (17 levels x 256 colours).
+const SHADED: u32 = 0xf9204;
+const SHADE_LIMIT: u32 = 0xee974;
+const SHADE_OF: u32 = 0xf9310;
+const SHADES: u32 = 0xf9810;
+const SHADES_LEN: u32 = 0x1100;
+const CAMERA_KIND: u32 = 0xededc;
+/// The cars' records (400h each; +1Ch: the headlights' state) and the player's number.
+const CARS: u32 = 0x10293c;
+const PLAYER: u32 = 0x123214;
+const IN_MIRROR: u32 = 0xedfa8;
+/// The smoke's blend tables and pictures: 16 pairs (table, sprite id), and the table of the first kind.
+const SMOKE_KINDS: u32 = 0x8b13c;
+const SMOKE_TABLE: u32 = 0xfcb10;
+/// The smoke and dust puffs of the main view (`408c1` copies them): 64 of each: kind (0 none, 1, 2), age, x, y, z,
+/// section.
+const PUFFS: u32 = 0x101878;
+/// Per section 64 bytes; the word at +2Ch: its ground (low byte), of 16 bytes each, whose first's low nibble is the
+/// puffs' pair in `SMOKE_KINDS`.
+const SECTION_INFO: u32 = 0x8bd0c;
+const GROUNDS: u32 = 0x1405e8;
+/// The full colour of the first table's puffs (smoke) and of the other's (dust), as the tables have them.
+const SMOKE: [u8; 3] = [216, 216, 216];
+const DUST: [u8; 3] = [208, 184, 160];
+
+/// In `35c52` (the backdrop): the horizon is worked out, nothing drawn yet; and a plain `ret`.
+const BACKDROP_AT: u32 = 0x35c57;
+const BACKDROP_RET: u32 = 0x35ce6;
+/// After the main view (before the mirror and the instruments).
+const VIEW_DONE: u32 = 0x37165;
+/// Night: the flat colour of a quad past the headlights set (`mov [ee914], 6060606h`), and its drawing.
+const DARK_QUAD: u32 = 0x33a9a;
+const DARK_QUAD_DRAWN: u32 = 0x33aa4;
+const FLAT_COLOUR: u32 = 0xee914;
+const STAGE_START: u32 = 0x20f12;
+/// A stage's weather chosen: `mov [1404f6], eax`.
+const WEATHER_SET: u32 = 0x27ca6;
+
+/// The index that marks "3D here": no car, instrument or other thing the game draws in a stage uses it (counted over
+/// the cars' pictures and the finished frames of the survey's stages).
+const KEY: u8 = 151;
+
+/// Scene units per unit of the game's.
+const SCALE: f64 = 64.0;
+/// The game's near plane, 1/16.
+const NEAR: f64 = 1.0 / 16.0;
+/// Sprites stand this much nearer than their foot (units): the game draws them after their section's quads.
+const SPRITE_PULL: f64 = 3.0;
+/// The backdrop's depth (units), behind everything.
+const FAR: f64 = 60_000.0;
+const BACKDROP_ROWS: u32 = 380;
+const BACKDROP_ABOVE: f64 = 280.0;
+const ATLAS_W: u32 = 1024;
+
+/// Texture corners of a quad's corners, by its orientation (`eea5c`).
+const TURNS: [[usize; 4]; 8] = [[0, 1, 2, 3], [1, 0, 3, 2], [3, 2, 1, 0], [2, 3, 0, 1], [0, 3, 2, 1], [3, 0, 1, 2], [1, 2, 3, 0], [2, 1, 0, 3]];
+const CORNERS: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+
+fn rd(a: u32) -> u32 {
+    unsafe { mem::rd32(a) }
+}
+fn rd16(a: u32) -> u32 {
+    (unsafe { mem::rd16(a) }) as u32
+}
+fn rd8(a: u32) -> u32 {
+    (unsafe { mem::rd8(a) }) as u32
+}
+fn fx(v: u32) -> f64 {
+    v as i32 as f64 / 65536.0
+}
+
+fn mode() -> &'static str {
+    static M: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    M.get_or_init(|| std::env::var("SR_RAC_NATIVE").unwrap_or_else(|_| "1".into()))
+}
+fn fake() -> bool {
+    mode() == "fake"
+}
+
+pub fn install(m: &mut Machine) -> Result<(), String> {
+    if mode() == "0" {
+        return Ok(());
+    }
+    m.install_observer("rac native: a stage starts", STAGE_START, stage_start)?;
+    m.install_observer("rac native: backdrop (the key under the native view)", BACKDROP_AT, backdrop)?;
+    m.install_observer("rac native: a quad in the dark", DARK_QUAD, dark_quad)?;
+    m.install_observer("rac native: main view drawn", VIEW_DONE, view_done)?;
+    if std::env::var_os("SR_RAC_WEATHER").is_some() {
+        m.install_observer("rac native: weather (SR_RAC_WEATHER)", WEATHER_SET, weather)?;
+    }
+    crate::vga::set_underlay(underlay);
+    Ok(())
+}
+
+/// `SR_RAC_WEATHER=0..6` (diagnostics): every stage's weather (dry, wet, snow, each by day and by night; 6 fog).
+fn weather(_: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
+    if let Some(w) = std::env::var("SR_RAC_WEATHER").ok().and_then(|v| v.parse().ok()).filter(|w| *w <= 6) {
+        f.eax = w;
+    }
+    HookResult::Resume(tramp)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The stage's geometry (the work file)
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Quad {
+    corners: [[f64; 3]; 4],
+    normals: [[f64; 3]; 2],
+    texture: u8,
+    turn: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Sprite {
+    foot: [f64; 3],
+    id: u8,
+    mirrored: bool,
+    /// Its height, units.
+    height: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Section {
+    quads: Vec<Quad>,
+    sprites: Vec<Sprite>,
+}
+
+/// One block of the work file (number `block`): its sections. None: not a block (cut short, an index out of range).
+fn parse_block(d: &[u8], block: u32) -> Option<Vec<Section>> {
+    let u16_at = |o: usize| d.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
+    let i16_at = |o: usize| u16_at(o).map(|v| v as u16 as i16 as f64);
+    let i32_at = |o: usize| d.get(o..o + 4).map(|b| i32::from_le_bytes(b.try_into().unwrap()) as f64 / 65536.0);
+    // the indices are of the game's tables, where the block has its slot of eight
+    let slot = (block & 7) as usize;
+    let (sec_table, sec_base, quad_table, quad_base, verts) = (u16_at(2)?, u16_at(4)?, u16_at(6)?, u16_at(8)?, u16_at(10)?);
+    let sections = u16_at(12)?;
+    let vertex = |i: usize| {
+        let o = verts + 12 * i.checked_sub(slot * 1024)?;
+        Some([i32_at(o)?, i32_at(o + 4)?, i32_at(o + 8)?])
+    };
+    let quad = |i: usize| {
+        let o = quad_base + u16_at(quad_table + 2 * i.checked_sub(slot * 512)?)?;
+        let (count, tex, one_plane) = (u16_at(o)?, u16_at(o + 2)?, u16_at(o + 4)? != 0);
+        if count != 4 {
+            return None;
+        }
+        let n = |o: usize| Some([i16_at(o)?, i16_at(o + 2)?, i16_at(o + 4)?]);
+        let first = n(o + 6)?;
+        let c = |k: usize| vertex(u16_at(o + 18 + 2 * k)?);
+        Some(Quad {
+            corners: [c(0)?, c(1)?, c(2)?, c(3)?],
+            normals: [first, if one_plane { first } else { n(o + 12)? }],
+            texture: tex as u8,
+            turn: (tex >> 12) as u8 & 7,
+        })
+    };
+    let mut out = Vec::with_capacity(sections);
+    for i in 0..sections {
+        let mut o = sec_base + u16_at(sec_table + 2 * i)?;
+        let quads = u16_at(o)?;
+        o += 16;
+        let mut s = Section::default();
+        for _ in 0..quads {
+            let (q, sprites) = (u16_at(o)?, u16_at(o + 2)?);
+            o += 4;
+            s.quads.extend(quad(q));
+            for _ in 0..sprites {
+                let (v, attr, size) = (u16_at(o)?, u16_at(o + 2)?, u16_at(o + 4)?);
+                o += 8;
+                if attr & 0xff != 0 {
+                    s.sprites.push(Sprite { foot: vertex(v)?, id: attr as u8, mirrored: attr & 0x8000 != 0, height: size as f64 / 2.0 });
+                }
+            }
+        }
+        out.push(s);
+    }
+    Some(out)
+}
+
+fn read_stage(m: &Machine) -> Result<Vec<Section>, String> {
+    let crate::vfs::Node::HostFile(path) = m.vfs.lookup(WORK_FILE).ok_or("no work file")? else { return Err("the work file is not a file".into()) };
+    let file = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let count = rd(m.img.link(SECTIONS));
+    let mut out = Vec::new();
+    for b in 0..MAX_BLOCKS.min(count.div_ceil(16)) {
+        let at = m.img.link(BLOCKS) + 8 * b;
+        let (from, len) = (rd(at) as usize, rd(at + 4) as usize);
+        let d = from.checked_add(len).and_then(|to| file.get(from..to)).ok_or(format!("block {b}: {from} + {len} beyond the file"))?;
+        let mut sections = parse_block(d, b).ok_or(format!("block {b} not understood"))?;
+        sections.resize(16, Section::default());
+        out.append(&mut sections);
+    }
+    // the game leaves the last one out (`3366e`)
+    out.truncate((count as usize).saturating_sub(1));
+    if out.is_empty() { Err("no sections".into()) } else { Ok(out) }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The scene: textures and materials
+
+/// A sprite's place in the atlas: its uv rectangle, its width over its height.
+#[derive(Clone, Copy, Debug)]
+struct Placed {
+    uv: [f32; 4],
+    aspect: f64,
+}
+
+struct Built {
+    sections: Vec<Section>,
+    scene: SceneData,
+    /// Material per texture.
+    mats: Vec<Option<u32>>,
+    backdrop: Option<u32>,
+    sprites: Vec<Option<Placed>>,
+    sprite_mat: u32,
+    /// The smoke's pictures: sprite id, material, aspect.
+    puffs: Vec<(u32, u32, f64)>,
+    /// First textures of the shade tables (four each), one table per texture size.
+    tables: Vec<u32>,
+    pal: [[u8; 3]; 256],
+    keyed: Keyed,
+}
+
+/// The copies the game draws the world with under the native view, `KEY` for every texel that is not a hole.
+#[derive(Default)]
+struct Keyed {
+    /// (the table entry's address, the original picture, the copy)
+    pictures: Vec<(u32, u32, Vec<u8>)>,
+    /// The palette's nearest other colour to the key's.
+    instead: u8,
+}
+
+fn palette(m: &Machine) -> [[u8; 3]; 256] {
+    let at = m.img.link(PALETTE);
+    std::array::from_fn(|i| [2, 1, 0].map(|k| rd8(at + 4 * i as u32 + k) as u8))
+}
+
+/// As the display shows it: the DAC has 6 bits.
+fn shown(c: [u8; 3]) -> u32 {
+    let e = |v: u8| ((v & 0xfc) | (v >> 6)) as u32;
+    e(c[0]) << 16 | e(c[1]) << 8 | e(c[2])
+}
+
+fn rgba(c: [u8; 3]) -> [u8; 4] {
+    let [_, r, g, b] = shown(c).to_be_bytes();
+    [r, g, b, 255]
+}
+
+fn nearest(pal: &[[u8; 3]; 256], to: u8) -> u8 {
+    let d = |i: usize| (0..3).map(|k| (pal[i][k] as i32 - pal[to as usize][k] as i32).pow(2)).sum::<i32>();
+    (1..=255usize).filter(|&i| i != to as usize).min_by_key(|&i| d(i)).unwrap_or(1) as u8
+}
+
+/// A sprite's rows (a u16 offset each from +4; a row: empty pixels at its right, pixel count, the pixels), as indices
+/// (0 = a hole), and the bytes the picture takes.
+fn sprite_picture(b: &[u8], w: usize, h: usize) -> Option<(Vec<u8>, usize)> {
+    let mut px = vec![0u8; w * h];
+    let mut end = 4 + 2 * h;
+    for y in 0..h {
+        let o = u16::from_le_bytes([*b.get(4 + 2 * y)?, *b.get(5 + 2 * y)?]) as usize;
+        let (gap, n) = (*b.get(o)? as usize, *b.get(o + 1)? as usize);
+        let row = b.get(o + 2..o + 2 + n)?;
+        end = end.max(o + 2 + n);
+        let left = w.checked_sub(gap + n)?;
+        px[y * w + left..y * w + left + n].copy_from_slice(row);
+    }
+    Some((px, end))
+}
+
+/// The same picture with every pixel that is not 0 the key.
+fn keyed_sprite(b: &[u8], h: usize, end: usize) -> Vec<u8> {
+    let mut out = b[..end].to_vec();
+    for y in 0..h {
+        let o = u16::from_le_bytes([b[4 + 2 * y], b[5 + 2 * y]]) as usize;
+        for v in &mut out[o + 2..o + 2 + b[o + 1] as usize] {
+            *v = if *v != 0 { KEY } else { 0 };
+        }
+    }
+    out
+}
+
+fn index_texture(w: u32, h: u32, pixels: Vec<u8>) -> TextureData {
+    TextureData { width: w, height: h, format: TexFormat::Intensity8, pixels, mipmaps: Mipmaps::None, key: None }
+}
+
+/// A shade table for textures of `w` x `h` (`Combine::Ramp`): the first of its four. (No shading until `table_updates`.)
+fn add_table(scene: &mut SceneData, w: u32, h: u32, pal: &[[u8; 3]; 256]) -> u32 {
+    let first = scene.textures.len() as u32;
+    for k in 0..4usize {
+        let mut px = vec![0u8; (4 * w * h) as usize];
+        for x in 0..64 {
+            px[4 * x..4 * x + 4].copy_from_slice(&rgba(pal[64 * k + x]));
+        }
+        scene.textures.push(TextureData { width: w, height: h, format: TexFormat::Rgba8, pixels: px, mipmaps: Mipmaps::None, key: None });
+    }
+    first
+}
+
+fn build(m: &Machine) -> Result<Built, String> {
+    let sections = read_stage(m)?;
+    let l = |a: u32| m.img.link(a);
+    let pal = palette(m);
+    let mut scene = SceneData::default();
+    let mut keyed = Keyed { pictures: Vec::new(), instead: nearest(&pal, KEY) };
+    let mut tables: Vec<((u32, u32), u32)> = Vec::new();
+    let mut table_for = |scene: &mut SceneData, w: u32, h: u32| match tables.iter().find(|t| t.0 == (w, h)) {
+        Some(t) => t.1,
+        None => {
+            let t = add_table(scene, w, h, &pal);
+            tables.push(((w, h), t));
+            t
+        }
+    };
+
+    let mut used = [false; 256];
+    let mut used_sprites = [false; 256];
+    for s in &sections {
+        s.quads.iter().for_each(|q| used[q.texture as usize] = true);
+        s.sprites.iter().for_each(|p| used_sprites[p.id as usize] = true);
+    }
+    let mut mats = vec![None; 256];
+    for t in 1..256u32 {
+        let entry = l(TEXTURES) + 16 * t;
+        let (at, h) = (rd(entry), rd(entry + 8));
+        if at == 0 || !matches!(h, 64 | 128 | 256) || !mem::readable(at, 64 * h) {
+            continue;
+        }
+        let holes = rd8(entry + 12) != 0;
+        let src = unsafe { mem::slice(at, 64 * h) };
+        keyed.pictures.push((entry, at, src.iter().map(|&v| if holes && v == 0 { 0 } else { KEY }).collect()));
+        if !used[t as usize] {
+            continue;
+        }
+        // (repeated in the texture itself: the shade-table texels are read without wrapping)
+        let (ru, rv) = (1 << rd8(entry + 13).min(3), 1 << rd8(entry + 14).min(3));
+        let (w, hh) = (64 * ru, h * rv);
+        let mut px = Vec::with_capacity((w * hh) as usize);
+        for y in 0..hh {
+            let o = (64 * (y % h)) as usize;
+            for _ in 0..ru {
+                px.extend_from_slice(&src[o..o + 64]);
+            }
+        }
+        let table = table_for(&mut scene, w, hh);
+        scene.textures.push(index_texture(w, hh, px));
+        let texture = scene.textures.len() as u32 - 1;
+        let base = if holes { Material::chroma_key(texture, 0) } else { Material::opaque(texture) };
+        mats[t as usize] = Some(scene.materials.len() as u32);
+        scene.materials.push(Material { wrap: [Wrap::Clamp; 2], combine: Combine::Ramp { table }, bilinear: true, ..base });
+    }
+
+    // the sprites, tallest first in rows of an atlas (a texel apart); the smoke's are the game's own to draw
+    let smoke: Vec<u32> = (0..16).map(|k| rd(l(SMOKE_KINDS) + 8 * k + 4)).chain([0x7f, 0x80]).collect();
+    let mut pics = Vec::new();
+    for id in 1..256u32 {
+        let entry = l(SPRITES) + 4 * id;
+        let at = rd(entry);
+        let (w, h) = (rd16(l(SPRITE_SIZES) + 4 * id), rd16(l(SPRITE_SIZES) + 4 * id + 2));
+        if at == 0 || w < 2 || h < 2 || w > 512 || h > 512 || smoke.contains(&id) || !mem::readable(at, 4 + 2 * h) {
+            continue;
+        }
+        // (its size is known from its rows: as far as memory goes)
+        let most = (4 + 2 * h + h * (w + 2)).min(0x10000);
+        let len = (0..=most / 64).rev().map(|k| most - 64 * k.min(most / 64)).filter(|&n| mem::readable(at, n)).max().unwrap_or(0);
+        let b = unsafe { mem::slice(at, len) };
+        let Some((px, end)) = sprite_picture(b, w as usize, h as usize) else {
+            crate::warn!("rac native: sprite {id} ({w} x {h}) not understood");
+            continue;
+        };
+        keyed.pictures.push((entry, at, keyed_sprite(b, h as usize, end)));
+        if used_sprites[id as usize] {
+            pics.push((id, w, h, px));
+        }
+    }
+    pics.sort_by_key(|p| std::cmp::Reverse(p.2));
+    let (mut x, mut y, mut row) = (0, 0, 0);
+    let mut places = Vec::new();
+    for &(_, w, h, _) in &pics {
+        if x + w + 1 > ATLAS_W {
+            (x, y, row) = (0, y + row, 0);
+        }
+        places.push((x, y));
+        x += w + 1;
+        row = row.max(h + 1);
+    }
+    let atlas_h = (y + row).max(64).next_power_of_two();
+    let mut atlas = vec![0u8; (ATLAS_W * atlas_h) as usize];
+    let mut sprites = vec![None; 256];
+    for ((id, w, h, px), &(x, y)) in pics.iter().zip(&places) {
+        for r in 0..*h {
+            let o = ((y + r) * ATLAS_W + x) as usize;
+            atlas[o..o + *w as usize].copy_from_slice(&px[(r * w) as usize..((r + 1) * w) as usize]);
+        }
+        let (aw, ah) = (ATLAS_W as f32, atlas_h as f32);
+        sprites[*id as usize] = Some(Placed { uv: [x as f32 / aw, y as f32 / ah, (x + w) as f32 / aw, (y + h) as f32 / ah], aspect: *w as f64 / *h as f64 });
+    }
+    let table = table_for(&mut scene, ATLAS_W, atlas_h);
+    scene.textures.push(index_texture(ATLAS_W, atlas_h, atlas));
+    let sprite_mat = scene.materials.len() as u32;
+    scene.materials.push(Material { wrap: [Wrap::Clamp; 2], combine: Combine::Ramp { table }, bilinear: true, ..Material::chroma_key(scene.textures.len() as u32 - 1, 0) });
+
+    let at = rd(l(BACKDROP));
+    let backdrop = mem::readable(at, 1024 * BACKDROP_ROWS).then(|| {
+        let px = unsafe { mem::slice(at, 1024 * BACKDROP_ROWS) }.to_vec();
+        scene.textures.push(TextureData {
+            width: 1024,
+            height: BACKDROP_ROWS,
+            format: TexFormat::Indexed8 { palette: Box::new(std::array::from_fn(|i| shown(pal[i]))) },
+            pixels: px,
+            mipmaps: Mipmaps::None,
+            key: None,
+        });
+        scene.materials.push(Material { wrap: [Wrap::Repeat, Wrap::Clamp], bilinear: true, ..Material::opaque(scene.textures.len() as u32 - 1) });
+        scene.materials.len() as u32 - 1
+    });
+    // the smoke: a pixel's low four bits are its strength in sixteenths
+    let mut puffs = Vec::new();
+    for id in [0x7fu32, 0x80] {
+        let at = rd(l(SPRITES) + 4 * id);
+        let (w, h) = (rd16(l(SPRITE_SIZES) + 4 * id), rd16(l(SPRITE_SIZES) + 4 * id + 2));
+        let most = (4 + 2 * h + h * (w + 2)).min(0x10000);
+        if at == 0 || w < 2 || h < 2 || !mem::readable(at, most) {
+            continue;
+        }
+        let Some((px, _)) = sprite_picture(unsafe { mem::slice(at, most) }, w as usize, h as usize) else { continue };
+        scene.textures.push(TextureData {
+            width: w,
+            height: h,
+            format: TexFormat::Rgba8,
+            pixels: px.iter().flat_map(|&v| [255, 255, 255, (v & 15) * 16]).collect(),
+            mipmaps: Mipmaps::None,
+            key: None,
+        });
+        puffs.push((id, scene.materials.len() as u32, w as f64 / h as f64));
+        scene.materials.push(Material { wrap: [Wrap::Clamp; 2], bilinear: true, ..Material::blended(Some(scene.textures.len() as u32 - 1), Blend::ALPHA) });
+    }
+    let tables = tables.iter().map(|t| t.1).collect();
+    Ok(Built { sections, scene, mats, backdrop, sprites, sprite_mat, puffs, tables, pal, keyed })
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// A frame
+
+/// The night's and fog's shading by distance (`3439b`).
+#[derive(Clone, Copy, Debug)]
+struct Shade {
+    limit: f64,
+    /// The night's cone: 0 = by depth only (fog), 1 = depth and the way aside in the view, 2 = of the car's lights
+    /// (their place in the view, the sine and cosine they are turned by).
+    cone: u8,
+    lights: [f64; 4],
+}
+
+impl Shade {
+    fn read(m: &Machine) -> Option<Shade> {
+        let g = |a: u32| rd(m.img.link(a));
+        if g(SHADED) == 0 {
+            return None;
+        }
+        let kind = g(CAMERA_KIND);
+        let cone = if g(WEATHER) == 6 || kind == 0xf { 0 } else if kind < 2 { 1 } else { 2 };
+        let turn = ((g(0xff580) << 16).wrapping_sub(g(0xff570)) >> 16).wrapping_sub(g(0x123474)) & 0xffff;
+        let table = |t: u32| (g(t + 4 * (turn >> 4)) as i32 >> 16) as f64 / 16384.0;
+        Some(Shade { limit: fx(g(SHADE_LIMIT)), cone, lights: [fx(g(0x100958)), fx(g(0x10095c)), table(0xa8be8), table(0xa9be8)] })
+    }
+
+    /// (`3439b`: 1000000h less the depth, which is negative ahead, less the way aside.)
+    /// The vertex colour's red (0..255 for the shading's range, `Combine::Ramp`) for a point of the view (z forward).
+    fn red(&self, x: f64, z: f64) -> u8 {
+        let (side, ahead) = match self.cone {
+            0 => (0.0, z),
+            1 => (x.abs(), z),
+            _ => {
+                let [lx, lz, s, c] = self.lights;
+                let (x, z) = (x - lx, -z - lz);
+                ((x * c + z * s).abs(), -(z * c - x * s))
+            }
+        };
+        // (below 256: beside the beam; above: along it)
+        let v = (256.0 + ahead - side).clamp(0.0, self.limit);
+        (v / self.limit * 255.0).round() as u8
+    }
+}
+
+/// The game's shading as the table textures take it: 17 rows of 256 colours (its darkness levels), then the ramp's
+/// 512 levels.
+fn shade_rows(m: &Machine, shade: Option<&Shade>) -> Vec<u8> {
+    let Some(s) = shade else {
+        let mut v: Vec<u8> = (0..17 * 256).map(|i| i as u8).collect();
+        v.resize(17 * 256 + 512, 0);
+        return v;
+    };
+    let (of, table) = (m.img.link(SHADE_OF), m.img.link(SHADES));
+    let mut v = unsafe { mem::slice(table, SHADES_LEN) }.to_vec();
+    v.extend((0..512u32).map(|i| rd8(of + (i as f64 / 511.0 * s.limit) as u32).min(16) as u8));
+    v
+}
+
+#[derive(Clone, Debug)]
+struct FrameState {
+    pos: [f64; 3],
+    /// World to view (x right, y down, z forward), rows.
+    rot: [[f64; 3]; 3],
+    focal: f64,
+    centre: [f64; 2],
+    /// The view's rectangle in the picture.
+    rect: [f32; 4],
+    section: i32,
+    range: i32,
+    shade: Option<Shade>,
+    /// The backdrop: its column at the view's middle, the horizon's row in the picture, its scale. None: `clear` only.
+    backdrop: Option<(f64, f64, f64)>,
+    clear: u32,
+    puffs: Vec<Puff>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Puff {
+    at: [f64; 3],
+    height: f64,
+    id: u32,
+    colour: [u8; 3],
+}
+
+/// The smoke to draw (`42b14`).
+fn read_puffs(m: &Machine, section: i32, range: i32) -> Vec<Puff> {
+    let g = |a: u32| rd(m.img.link(a));
+    let info = g(SECTION_INFO);
+    (0..64u32)
+        .filter_map(|i| {
+            let f = |k: u32| g(PUFFS + 0x100 * k + 4 * i);
+            let (kind, age, s) = (f(0), f(1) as f64, f(5));
+            if !matches!(kind, 1 | 2) || (s as i32 - section).abs() > range {
+                return None;
+            }
+            let (table, id, height) = if kind == 1 {
+                (m.img.link(SMOKE_TABLE), 0x7f, (2.0 * age + 256.0) / 256.0)
+            } else {
+                let at = info.wrapping_add(64 * s + 0x2c);
+                let ground = if mem::readable(at, 2) { rd8(at) } else { 0 };
+                let k = m.img.link(SMOKE_KINDS) + 8 * (rd8(m.img.link(GROUNDS) + 16 * ground) & 15);
+                (rd(k), rd(k + 4), (age + 16.0) / 16.0)
+            };
+            Some(Puff { at: [2, 3, 4].map(|k| fx(f(k))), height, id, colour: if table == m.img.link(SMOKE_TABLE) { SMOKE } else { DUST } })
+        })
+        .collect()
+}
+
+
+fn frame_state(m: &Machine, pal: &[[u8; 3]; 256]) -> FrameState {
+    let g = |a: u32| rd(m.img.link(a));
+    let c = |i: u32, j: u32| fx(g(VIEW_ROT + 16 * j + 4 * i));
+    let rot = [[c(0, 0), c(0, 1), c(0, 2)], [c(1, 0), c(1, 1), c(1, 2)], [-c(2, 0), -c(2, 1), -c(2, 2)]];
+    let (w, h, x0, y0) = (g(VIEW_SIZE) as f64, g(VIEW_SIZE + 4) as f64, g(VIEW_AT) as f64, g(VIEW_AT + 4) as f64);
+    let weather = g(WEATHER);
+    // (`35d1c`, `35d0c`: night and fog fill the view with one colour)
+    let plain = match weather {
+        1 | 3 | 5 => Some(5),
+        6 => Some(0x1f),
+        _ => None,
+    };
+    let (section, range) = (g(SECTION_AT) as i32, range(g(RANGE) as i32));
+    FrameState {
+        pos: [0, 4, 8].map(|k| fx(g(VIEW_POS + k))),
+        rot,
+        focal: g(FOCAL) as f64,
+        centre: [x0 + g(CENTRE) as f64, y0 + g(CENTRE + 4) as f64],
+        rect: [x0 as f32, y0 as f32, (x0 + w) as f32, (y0 + h) as f32],
+        section,
+        range,
+        puffs: read_puffs(m, section, range),
+        shade: Shade::read(m),
+        backdrop: plain.is_none().then(|| ((rd16(m.img.link(HEADING)) & 0x7fff) as f64 / 32.0, y0 + g(HORIZON) as i32 as f64, g(VIEW_SCALE) as f64 / 256.0)),
+        clear: shown(pal[plain.unwrap_or(0)]),
+    }
+}
+
+/// Sections drawn each way of the view's (the game: 40, or 32 at a lower detail). `SR_RAC_RANGE` (diagnostics).
+fn range(game: i32) -> i32 {
+    static ENV: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| std::env::var("SR_RAC_RANGE").ok()?.parse().ok()).unwrap_or(game).clamp(1, 1000)
+}
+
+fn dot(a: &[f64; 3], b: &[f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// The mesh being built, in the scene's units about the camera.
+struct Builder<'a> {
+    fs: &'a FrameState,
+    vertices: Vec<Vertex>,
+    /// Indices per material.
+    lists: Vec<Vec<u32>>,
+}
+
+impl Builder<'_> {
+    fn push(&mut self, d: [f64; 3], uv: [f32; 2], red: u8) -> u32 {
+        self.vertices.push(Vertex { pos: d.map(|v| (v * SCALE) as f32), normal: [0.0; 3], uv, color: [red, 255, 255, 255] });
+        self.vertices.len() as u32 - 1
+    }
+
+    fn red(&self, d: &[f64; 3]) -> u8 {
+        self.fs.shade.map_or(255, |s| s.red(dot(&self.fs.rot[0], d), dot(&self.fs.rot[2], d)))
+    }
+
+    fn quad(&mut self, q: &Quad, mat: u32) {
+        let d = q.corners.map(|c| std::array::from_fn::<f64, 3, _>(|k| c[k] - self.fs.pos[k]));
+        // the game's test: a side is seen when its normal looks back at the eye
+        let seen = [dot(&q.normals[0], &d[0]) <= 0.0, dot(&q.normals[1], &d[2]) <= 0.0];
+        if !seen[0] && !seen[1] {
+            return;
+        }
+        let turn = TURNS[(q.turn & 7) as usize];
+        let v: [u32; 4] = std::array::from_fn(|k| {
+            let red = self.red(&d[k]);
+            self.push(d[k], CORNERS[turn[k]], red)
+        });
+        let list = &mut self.lists[mat as usize];
+        if seen[0] {
+            list.extend([v[0], v[1], v[3]]);
+        }
+        if seen[1] {
+            list.extend([v[2], v[3], v[1]]);
+        }
+    }
+
+    /// Four corners facing the screen: `at` the middle of the lower edge (from the eye), sizes along the screen.
+    fn card(&mut self, at: [f64; 3], half: f64, height: f64, uv: [f32; 4], red: u8, mat: u32) {
+        let [right, down, _] = self.fs.rot;
+        let v = [(-half, -height, uv[0], uv[1]), (half, -height, uv[2], uv[1]), (half, 0.0, uv[2], uv[3]), (-half, 0.0, uv[0], uv[3])]
+            .map(|(x, y, s, t)| self.push(std::array::from_fn(|k| at[k] + right[k] * x + down[k] * y), [s, t], red));
+        self.lists[mat as usize].extend([v[0], v[1], v[2], v[0], v[2], v[3]]);
+    }
+
+    fn sprite(&mut self, s: &Sprite, p: &Placed, mat: u32) {
+        let d: [f64; 3] = std::array::from_fn(|k| s.foot[k] - self.fs.pos[k]);
+        let z = dot(&self.fs.rot[2], &d);
+        if z <= NEAR {
+            return;
+        }
+        // nearer along the line of sight, and smaller by as much: the same picture
+        let k = 1.0 - (SPRITE_PULL / z).min(0.25);
+        let uv = if s.mirrored { [p.uv[2], p.uv[1], p.uv[0], p.uv[3]] } else { p.uv };
+        let red = self.red(&d);
+        self.card(d.map(|v| v * k), s.height * p.aspect * k / 2.0, s.height * k, uv, red, mat);
+    }
+
+    /// The backdrop: a picture 1024 pixels round (twice), its row 280 on the horizon, turned with the view's roll about
+    /// the horizon's middle.
+    fn backdrop(&mut self, (column, horizon, scale): (f64, f64, f64), mat: u32) {
+        let fs = self.fs;
+        // the world's up on the screen
+        let (ux, uy) = (-fs.rot[0][1], -fs.rot[1][1]);
+        let n = ux.hypot(uy).max(1e-6);
+        let (ux, uy) = (ux / n, uy / n);
+        let middle = (fs.rect[0] + fs.rect[2]) as f64 / 2.0;
+        const HALF: f64 = 2048.0;
+        let at = |x: f64, up: f64| {
+            // screen: along the horizon (right of up), and up
+            let (sx, sy) = (middle + x * -uy + up * ux, horizon + x * ux + up * uy);
+            let (vx, vy) = ((sx - fs.centre[0]) / fs.focal * FAR, (sy - fs.centre[1]) / fs.focal * FAR);
+            std::array::from_fn::<f64, 3, _>(|k| fs.rot[0][k] * vx + fs.rot[1][k] * vy + fs.rot[2][k] * FAR)
+        };
+        let u = |x: f64| ((column + x / scale) / 1024.0) as f32;
+        let t = |up: f64| ((BACKDROP_ABOVE - up / scale) / BACKDROP_ROWS as f64) as f32;
+        let v = [(-HALF, 1500.0), (HALF, 1500.0), (HALF, -1500.0), (-HALF, -1500.0)].map(|(x, up)| self.push(at(x, up), [u(x), t(up)], 255));
+        self.lists[mat as usize].extend([v[0], v[1], v[2], v[0], v[2], v[3]]);
+    }
+}
+
+fn puffs(w: &mut Builder, b: &Built) {
+    let fs = w.fs;
+    let mut list: Vec<(f64, [f64; 3], &Puff)> = fs
+        .puffs
+        .iter()
+        .map(|p| {
+            let d: [f64; 3] = std::array::from_fn(|k| p.at[k] - fs.pos[k]);
+            (dot(&fs.rot[2], &d), d, p)
+        })
+        .filter(|p| p.0 > NEAR)
+        .collect();
+    list.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (z, d, p) in list {
+        let Some(&(_, mat, aspect)) = b.puffs.iter().find(|m| m.0 == p.id) else { continue };
+        let k = 1.0 - (SPRITE_PULL / z).min(0.25);
+        let from = w.vertices.len();
+        w.card(d.map(|v| v * k), p.height * aspect * k / 2.0, p.height * k, [0.0, 0.0, 1.0, 1.0], 255, mat);
+        w.vertices[from..].iter_mut().for_each(|v| v.color = [p.colour[0], p.colour[1], p.colour[2], 255]);
+    }
+}
+
+fn world_mesh(b: &Built, fs: &FrameState) -> FrameMesh {
+    let mut w = Builder { fs, vertices: Vec::with_capacity(8192), lists: vec![Vec::new(); b.scene.materials.len()] };
+    if let (Some(bd), Some(mat)) = (fs.backdrop, b.backdrop) {
+        w.backdrop(bd, mat);
+    }
+    let from = (fs.section - fs.range).max(0) as usize;
+    let to = ((fs.section + fs.range + 1).max(0) as usize).min(b.sections.len());
+    for s in b.sections.get(from..to).unwrap_or(&[]) {
+        for q in &s.quads {
+            if let Some(mat) = b.mats[q.texture as usize] {
+                w.quad(q, mat);
+            }
+        }
+        for p in &s.sprites {
+            if let Some(placed) = &b.sprites[p.id as usize] {
+                w.sprite(p, placed, b.sprite_mat);
+            }
+        }
+    }
+    puffs(&mut w, b);
+    let mut mesh = Mesh { vertices: w.vertices, ..Default::default() };
+    for (i, list) in w.lists.into_iter().enumerate().filter(|(_, l)| !l.is_empty()) {
+        let at = mesh.indices.len() as u32;
+        mesh.indices.extend(list);
+        mesh.ranges.push(MeshRange { material: i as u32, indices: at..mesh.indices.len() as u32 });
+    }
+    FrameMesh { origin: fs.pos.map(|v| v * SCALE), mesh: std::sync::Arc::new(mesh), kept: None, scenery: true }
+}
+
+fn frame_data(b: &Built, fs: &FrameState) -> FrameData {
+    let r = &fs.rot;
+    let camera = Camera {
+        pos: fs.pos.map(|v| v * SCALE),
+        rot: std::array::from_fn(|k| r[k / 3][k % 3] as f32),
+        proj: Projection {
+            center: fs.centre.map(|v| v as f32),
+            scale: [fs.focal as f32; 2],
+            near: (NEAR * SCALE) as f32,
+            far: (2.0 * FAR * SCALE) as f32,
+        },
+    };
+    let c = fs.clear;
+    let view = View { camera, viewport: fs.rect, mirror: false, clear: Some([(c >> 16) as u8, (c >> 8) as u8, c as u8, 255]), fog: None, sky: None };
+    FrameData { views: vec![view], meshes: vec![world_mesh(b, fs)], ..Default::default() }
+}
+
+/// The shade tables' new contents (`shade_rows`), for every texture size.
+fn table_updates(tables: &[u32], rows: &[u8], pal: &[[u8; 3]; 256]) -> Vec<TextureUpdate> {
+    let (levels, ramp) = rows.split_at(17 * 256);
+    let mut out = Vec::with_capacity(5 * tables.len());
+    for &t in tables {
+        for k in 0..4usize {
+            let pixels = (0..17).flat_map(|r| levels[256 * r + 64 * k..][..64].iter().flat_map(|&i| rgba(pal[i as usize]))).collect();
+            out.push(TextureUpdate { texture: t + k as u32, rect: Some([0, 0, 64, 17]), pixels });
+        }
+        out.push(TextureUpdate { texture: t, rect: Some([0, 32, 64, 8]), pixels: ramp.iter().flat_map(|&l| [l, l, l, 255]).collect() });
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The game's drawing
+
+#[derive(Default)]
+struct Native {
+    /// The renderer setting, read when a stage starts.
+    on: bool,
+    failed: bool,
+    built: Option<Built>,
+    /// Counts the scenes built; the one the renderer has.
+    number: u32,
+    uploaded: u32,
+    /// The world is being drawn with the keyed copies; the tables' bytes to put back.
+    swapped: bool,
+    saved: Vec<(u32, u8)>,
+    /// The last main view, and whether it is of the picture about to be shown.
+    last: Option<FrameData>,
+    fresh: bool,
+    /// The shade tables' rows, as last made, and whether the renderer has them.
+    rows: Vec<u8>,
+    rows_sent: bool,
+    frames: u64,
+}
+
+static NATIVE: Mutex<Option<Native>> = Mutex::new(None);
+
+fn with_native<R>(f: impl FnOnce(&mut Native) -> R) -> R {
+    f(NATIVE.lock().unwrap().get_or_insert_with(Native::default))
+}
+
+fn stage_start(_: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
+    with_native(|n| {
+        n.put_back();
+        let frames = n.frames;
+        let number = n.number;
+        let uploaded = n.uploaded;
+        *n = Native { on: fake() || crate::native::frame::requested(), frames, number, uploaded, ..Default::default() };
+        crate::info!("rac native: a stage starts, {}", if n.on { "Claude Renderer" } else { "original software renderer" });
+    });
+    HookResult::Resume(tramp)
+}
+
+impl Native {
+    /// The world's pictures become the key's.
+    fn swap(&mut self, m: &Machine) {
+        let Some(b) = &self.built else { return };
+        for (entry, original, copy) in &b.keyed.pictures {
+            if rd(*entry) == *original {
+                unsafe { mem::wr32(*entry, copy.as_ptr() as usize as u32) };
+            }
+        }
+        // the tables the game draws through (the shades, the smoke's blends: a row per level, a column per colour under
+        // it): the key stays the key, and nothing else becomes it
+        let mut tables = vec![m.img.link(SMOKE_TABLE)];
+        if rd(m.img.link(SHADED)) != 0 {
+            tables.push(m.img.link(SHADES));
+        }
+        for k in 0..16 {
+            let t = rd(m.img.link(SMOKE_KINDS) + 8 * k);
+            if !tables.contains(&t) && mem::readable(t, SHADES_LEN) {
+                tables.push(t);
+            }
+        }
+        self.saved.clear();
+        for t in tables {
+            for (i, v) in unsafe { mem::slice_mut(t, SHADES_LEN) }.iter_mut().enumerate() {
+                let new = if i & 0xff == KEY as usize { KEY } else if *v == KEY { b.keyed.instead } else { continue };
+                if new != *v {
+                    self.saved.push((t + i as u32, *v));
+                    *v = new;
+                }
+            }
+        }
+        self.swapped = true;
+    }
+
+    fn put_back(&mut self) {
+        if !std::mem::take(&mut self.swapped) {
+            return;
+        }
+        for (entry, original, copy) in self.built.iter().flat_map(|b| &b.keyed.pictures) {
+            if rd(*entry) == copy.as_ptr() as usize as u32 {
+                unsafe { mem::wr32(*entry, *original) };
+            }
+        }
+        for (at, v) in self.saved.drain(..) {
+            unsafe { mem::wr8(at, v) };
+        }
+    }
+}
+
+/// The main view's backdrop: under the native view, its fill with the key instead, and the world's pictures keyed.
+fn backdrop(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
+    // diagnostics: the player's headlights, 0 (both broken) to 3, as crashes leave them
+    static LIGHTS: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    if let Some(l) = LIGHTS.get_or_init(|| std::env::var("SR_RAC_LIGHTS").ok()?.parse().ok().filter(|&l| l <= 3)) {
+        unsafe { mem::wr32(m.img.link(CARS) + (rd(m.img.link(PLAYER)) << 10) + 0x1c, *l) };
+    }
+    if rd(m.img.link(IN_MIRROR)) != 0 {
+        return HookResult::Resume(tramp);
+    }
+    let mm: &Machine = m;
+    let keyed = with_native(|n| {
+        if !n.on || n.failed {
+            return false;
+        }
+        if n.built.is_none() {
+            let t = std::time::Instant::now();
+            match build(mm) {
+                Ok(b) => {
+                    let (q, s) = b.sections.iter().fold((0, 0), |a, s| (a.0 + s.quads.len(), a.1 + s.sprites.len()));
+                    crate::info!(
+                        "rac native: {} sections, {q} quads, {s} sprites, {} materials, {} textures, in {} ms",
+                        b.sections.len(),
+                        b.scene.materials.len(),
+                        b.scene.textures.len(),
+                        t.elapsed().as_millis()
+                    );
+                    n.built = Some(b);
+                    n.number += 1;
+                    n.rows = shade_rows(mm, None);
+                    n.rows_sent = true;
+                }
+                Err(e) => {
+                    crate::warn!("rac native: this stage with the original renderer: {e}");
+                    n.failed = true;
+                    return false;
+                }
+            }
+        }
+        if !fake() {
+            n.swap(mm);
+        }
+        !fake()
+    });
+    if !keyed {
+        return HookResult::Resume(tramp);
+    }
+    let g = |a: u32| rd(m.img.link(a));
+    let (buf, w, h) = (g(VIEW_BUF), g(VIEW_SIZE).min(640), g(VIEW_SIZE + 4).min(480));
+    for y in 0..h {
+        unsafe { mem::slice_mut(buf + 640 * y, w) }.fill(KEY);
+    }
+    HookResult::Resume(m.img.link(BACKDROP_RET))
+}
+
+fn dark_quad(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
+    if with_native(|n| n.swapped) {
+        unsafe { mem::wr32(m.img.link(FLAT_COLOUR), u32::from_ne_bytes([KEY; 4])) };
+        return HookResult::Resume(m.img.link(DARK_QUAD_DRAWN));
+    }
+    HookResult::Resume(tramp)
+}
+
+/// The main view is drawn: the game's own pictures back, the frame's native view made.
+fn view_done(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
+    let mm: &Machine = m;
+    with_native(|n| {
+        let keyed = n.swapped;
+        n.put_back();
+        (n.last, n.fresh) = (None, false);
+        let Some(b) = n.built.as_ref().filter(|_| keyed || fake()) else { return };
+        n.frames += 1;
+        let t = std::time::Instant::now();
+        let fs = frame_state(mm, &b.pal);
+        let rows = shade_rows(mm, fs.shade.as_ref());
+        if rows != n.rows {
+            (n.rows, n.rows_sent) = (rows, false);
+        }
+        let fd = frame_data(b, &fs);
+        if n.frames % 300 == 1 {
+            let mesh = &fd.meshes[0].mesh;
+            crate::debug!(
+                "rac native: frame {}: section {}, {} triangles in {} ranges, {:.2} ms",
+                n.frames,
+                fs.section,
+                mesh.indices.len() / 3,
+                mesh.ranges.len(),
+                t.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        (n.last, n.fresh) = (Some(fd), true);
+    });
+    HookResult::Resume(tramp)
+}
+
+/// At every shown picture (`vga::frame`): the native view under the key.
+fn underlay(b: &mut dyn crate::glide::Backend, _size: (u32, u32), pixels: &mut [u8]) -> Option<u8> {
+    let mut g = NATIVE.lock().unwrap();
+    let n = g.as_mut()?;
+    let built = n.built.as_ref()?;
+    let fd = n.last.as_mut()?;
+    // a picture without a new view (a pause) still shows the last one, a menu's does not
+    if !std::mem::take(&mut n.fresh) && pixels.iter().filter(|&&i| i == KEY).count() * 5 < pixels.len() {
+        return None;
+    }
+    if n.uploaded != n.number {
+        if let Err(e) = b.native_scene(&built.scene) {
+            crate::warn!("rac native: the renderer refused the scene: {e}");
+            n.failed = true;
+            return None;
+        }
+        n.uploaded = n.number;
+        n.rows_sent = false;
+    }
+    fd.texture_updates = if std::mem::replace(&mut n.rows_sent, true) { Vec::new() } else { table_updates(&built.tables, &n.rows, &built.pal) };
+    // a fade: the DAC against the stage's palette
+    let sum = |p: &mut dyn Iterator<Item = u8>| p.map(|v| v as u32).sum::<u32>();
+    let full = sum(&mut built.pal.iter().flatten().map(|v| v >> 2)).max(1);
+    let now = sum(&mut crate::vga::palette().iter().flatten().map(|v| v & 63));
+    if now < full {
+        crate::vga::set_dim((((full - now) as f64 / full as f64 * 255.0).round() as u32 & !7) as u8);
+    }
+    if let Err(e) = b.native_frame(fd).and_then(|_| b.native_view(fd, 0).map(|_| ())) {
+        crate::warn!("rac native: {e}");
+        return None;
+    }
+    Some(KEY)
+}
+
+/// `SR_RAC_CPU` (diagnostics), at every shown stage picture.
+pub fn present() {
+    static SPEC: std::sync::OnceLock<Option<(std::path::PathBuf, Vec<u64>)>> = std::sync::OnceLock::new();
+    let Some((dir, frames)) = SPEC.get_or_init(|| {
+        let v = std::env::var("SR_RAC_CPU").ok()?;
+        let (dir, list) = v.split_once(',')?;
+        Some((dir.into(), list.split(',').filter_map(|f| f.trim().parse().ok()).collect()))
+    }) else {
+        return;
+    };
+    let mut g = NATIVE.lock().unwrap();
+    let Some(n) = g.as_mut() else { return };
+    let number = n.frames;
+    if !n.fresh || !frames.contains(&number) {
+        return;
+    }
+    let (Some(b), Some(fd), Some((w, h, px))) = (n.built.as_mut(), n.last.as_ref(), crate::vga::picture()) else { return };
+    for u in table_updates(&b.tables, &n.rows, &b.pal) {
+        let t = &mut b.scene.textures[u.texture as usize];
+        let top = u.rect.map_or(0, |r| r[1] as usize);
+        for (r, row) in u.pixels.chunks_exact(4 * 64).enumerate() {
+            let o = 4 * (top + r) * t.width as usize;
+            t.pixels[o..o + 4 * 64].copy_from_slice(row);
+        }
+    }
+    let scene = super::hioctane_scene::cpu_render(&b.scene, &fd.meshes, &fd.views[0], w as usize, h as usize);
+    let dac = crate::vga::palette();
+    let game: Vec<u32> = px.iter().map(|&i| shown(dac[i as usize].map(|v| v << 2))).collect();
+    let mix: Vec<u32> = px.iter().zip(&game).zip(&scene).map(|((&i, &g), &s)| if i == KEY { s } else { g }).collect();
+    let _ = std::fs::create_dir_all(dir);
+    for (name, p) in [("game", &game), ("cpu", &scene), ("mix", &mix)] {
+        let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+        out.extend(p.iter().flat_map(|c| [(c >> 16) as u8, (c >> 8) as u8, *c as u8]));
+        let _ = std::fs::write(dir.join(format!("{name}{number}.ppm")), out);
+    }
+    crate::info!("rac native: pictures of frame {number} written");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A block (number 9: slot 1) of one section: a quad with a mirrored sprite on its second corner.
+    fn block() -> Vec<u8> {
+        let mut d = vec![0u8; 256];
+        let mut w = |o: usize, v: u16| d[o..o + 2].copy_from_slice(&v.to_le_bytes());
+        for (o, v) in [(2, 20), (4, 24), (6, 60), (8, 64), (10, 100), (12, 1), (14, 1), (16, 4)] {
+            w(o, v);
+        }
+        w(20, 0);
+        w(24, 1); // the section: one quad
+        w(40, 512); // the quad's index, in slot 1
+        w(42, 1); // one sprite
+        for (o, v) in [(44, 1025), (46, 0x8000 | 79), (48, 6)] {
+            w(o, v);
+        }
+        w(60, 0);
+        for (o, v) in [(64, 4), (66, 0x3000 | 17), (68, 0), (70, 1), (76, (-2i16) as u16)] {
+            w(o, v);
+        }
+        for k in 0..4 {
+            w(82 + 2 * k, 1024 + k as u16);
+        }
+        for k in 0..4usize {
+            d[100 + 12 * k..104 + 12 * k].copy_from_slice(&((k as i32 + 1) << 16).to_le_bytes());
+        }
+        d
+    }
+
+    #[test]
+    fn a_block_is_read() {
+        let s = parse_block(&block(), 9).unwrap();
+        assert_eq!(s.len(), 1);
+        let q = s[0].quads[0];
+        assert_eq!((q.texture, q.turn), (17, 3));
+        assert_eq!(q.corners.map(|c| c[0]), [1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(q.normals, [[1.0, 0.0, 0.0], [-2.0, 0.0, 0.0]]);
+        assert_eq!(s[0].sprites, [Sprite { foot: [2.0, 0.0, 0.0], id: 79, mirrored: true, height: 3.0 }]);
+        // cut short, or read as another slot's: refused, not read past
+        assert!(parse_block(&block()[..120], 9).is_none());
+        assert!(parse_block(&[], 0).is_none());
+    }
+
+    #[test]
+    fn a_sprite_picture_and_its_keyed_copy() {
+        // two rows of 4: `. 5 0 .` and `7 8 9 1`
+        let b = [0, 0, 0, 0, 8, 0, 12, 0, 1, 2, 5, 0, 0, 4, 7, 8, 9, 1, 99];
+        let (px, end) = sprite_picture(&b, 4, 2).unwrap();
+        assert_eq!(px, [0, 5, 0, 0, 7, 8, 9, 1]);
+        assert_eq!(end, 18);
+        let k = keyed_sprite(&b, 2, end);
+        assert_eq!(sprite_picture(&k, 4, 2).unwrap().0, [0, KEY, 0, 0, KEY, KEY, KEY, KEY]);
+        assert!(sprite_picture(&b[..15], 4, 2).is_none());
+    }
+
+    #[test]
+    fn shades_by_distance() {
+        let fog = Shade { limit: 764.0, cone: 0, lights: [0.0; 4] };
+        assert!(fog.red(500.0, 10.0) == fog.red(0.0, 10.0) && fog.red(0.0, 10.0) < fog.red(0.0, 300.0));
+        assert_eq!(fog.red(0.0, 5000.0), 255);
+        let night = Shade { cone: 1, ..fog };
+        assert!(night.red(-50.0, 100.0) == night.red(50.0, 100.0) && night.red(50.0, 100.0) < night.red(0.0, 100.0));
+    }
+}

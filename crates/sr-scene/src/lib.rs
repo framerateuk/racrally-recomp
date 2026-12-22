@@ -361,6 +361,10 @@ pub enum Combine {
     /// carry it (the vertex colour fades toward the table's fog row). With a colour-keyed material, index texels of
     /// the key (an [`TexFormat::Intensity8`] index 0: key 0) are holes.
     Lookup { table: u32 },
+    /// [`Combine::Lookup`] with a ramp from the vertex colour to the row, for shades that change in uneven steps:
+    /// the vertex colour's red (0..1, x 511, interpolated per pixel, then truncated) is an index in the 512 levels
+    /// held in the first table texture's rows 32..40 (64 a row, the red byte), and that level is the row (0..31).
+    Ramp { table: u32 },
 }
 
 /// A mesh vertex.

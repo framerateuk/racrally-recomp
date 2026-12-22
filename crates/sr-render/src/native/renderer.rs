@@ -74,6 +74,8 @@ const F_NOFOG: u32 = 256;
 /// `Combine::Lookup`: the texel is an index into the shade table layers in `env` (uint bits).
 const F_LOOKUP: u32 = 512;
 const F_BILINEAR: u32 = 1024;
+/// `Combine::Ramp`: the table's row through the ramp in its first layer.
+const F_RAMP: u32 = 2048;
 
 const V_MIRROR: u32 = 1;
 const V_FADES: u32 = 2;
@@ -881,7 +883,7 @@ impl NativeRenderer {
         // shade-table materials: the texture and its table's four layers in one array
         let mut mat_lookup: Vec<Option<[u32; 4]>> = vec![None; scene.materials.len()];
         for (i, m) in scene.materials.iter().enumerate() {
-            let (Some(t), Combine::Lookup { table }) = (m.texture, m.combine) else { continue };
+            let (Some(t), Combine::Lookup { table } | Combine::Ramp { table }) = (m.texture, m.combine) else { continue };
             if mat_tex[i].is_some() || (table as usize + 4) > scene.textures.len() {
                 continue;
             }
@@ -965,6 +967,9 @@ impl NativeRenderer {
             }
             if let Some(l) = mat_lookup[i] {
                 flags |= F_LOOKUP;
+                if matches!(m.combine, Combine::Ramp { .. }) {
+                    flags |= F_RAMP;
+                }
                 env = l.map(f32::from_bits);
             }
             if matches!(m.transparency, Transparency::Blended(b) if b.src == BlendFactor::DstColor || b.dst == BlendFactor::SrcColor) {

@@ -1,7 +1,7 @@
 //! Network Q RAC Rally Championship (Magnetic Fields / Europress, 1996): `RAL.EXE`, "Rally 3.0.33 (16.9.96)",
 //! 1,376,927 bytes. A Watcom DOS/4GW program, mostly assembly, software-drawn (`crate::vga`: VESA 101h, banked, two
-//! pages flipped with 4F07h), Miles AIL sound and CD music. The picture and the CD music; no sound effects yet
-//! (games/windows/RAC Rally Championship Recomp/PLAN.md has the survey):
+//! pages flipped with 4F07h), Miles AIL sound (`racrally_sound`) and CD music; its road and scenery through the native
+//! renderer (`racrally_scene`). games/windows/RAC Rally Championship Recomp/PLAN.md has the survey:
 //! * the clock: a Miles timer at 50 Hz (`1f59f`: tick counters, the driving, the sound channels) and the films' at
 //!   200 Hz (`1a2fb`); the timer functions of Miles go to the scheduler. The pictures are drawn as fast as they are
 //!   shown, the driving counts ticks: no pacing of the game's own is needed;
@@ -86,6 +86,7 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
     if std::env::var_os("SR_HIO_DUMP").is_some() {
         m.install_observer("survey: main view drawn", 0x37165, survey)?;
     }
+    super::racrally_scene::install(m)?;
     m.install_observer("automatic gears: 1st from neutral", 0x2bdfe, auto_first)?;
     m.install_observer("menus: joystick looked at", 0x1c154, menu_stick)?;
     m.install_observer("menus: joystick repeat", 0x1c1d5, menu_repeat)?;
@@ -368,6 +369,7 @@ fn stage_picture(m: &mut Machine, _: &mut HookFrame, _: u32) -> HookResult {
     IN_STAGE.store(true, Relaxed);
     // without a display to wait for (headless, VSync off): not faster than 100 pictures a second
     std::thread::sleep(Duration::from_millis(10).saturating_sub(since_shown()));
+    super::racrally_scene::present();
     show(m);
     deliver(m);
     HookResult::Resume(m.img.link(0x21067))

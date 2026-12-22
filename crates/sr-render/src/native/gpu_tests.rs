@@ -1358,6 +1358,43 @@ fn lookup_reads_the_shade_table_by_index_and_row() {
 }
 
 #[test]
+fn ramp_finds_the_shade_table_row() {
+    let h = Harness::new(64, 48);
+    let tile = TextureData { width: 64, height: 64, format: TexFormat::Intensity8, pixels: vec![70; 64 * 64], mipmaps: Mipmaps::None, key: None };
+    // four layers: rows 0..32 colours that say where they are; the first's rows 32..40 the ramp: level 5 below 300, 9 from there
+    let table = |k: u8| TextureData {
+        width: 64,
+        height: 64,
+        format: TexFormat::Rgba8,
+        pixels: (0..64u32 * 64)
+            .flat_map(|i| {
+                let (x, y) = (i % 64, i / 64);
+                if y >= 32 {
+                    [if (y - 32) * 64 + x < 300 { 5 } else { 9 }, 0, 0, 255]
+                } else {
+                    [k * 60, x as u8 * 4, y as u8 * 4, 255]
+                }
+            })
+            .collect(),
+        mipmaps: Mipmaps::None,
+        key: None,
+    };
+    let scene = SceneData {
+        textures: vec![table(0), table(1), table(2), table(3), tile],
+        materials: vec![Material { combine: Combine::Ramp { table: 0 }, ..Material::opaque(4) }],
+        ..Default::default()
+    };
+    // red x 511 / 255: 149 = 298.6, 150 = 300.6
+    for (red, level) in [(0, 5), (149, 5), (150, 9), (255, 9)] {
+        let quad = square(0, 0.0, 0.0, 0.0, 4000.0, [red, 0, 0, 255]);
+        let frame = FrameData { views: vec![view()], meshes: vec![FrameMesh { origin: [0.0, 0.0, 1000.0], mesh: quad.into(), kept: None, scenery: false }], ..Default::default() };
+        h.clear([0.0; 4]);
+        h.native(&scene, &frame, 0.0);
+        assert_eq!(h.color_at(&h.colors(), 20, 24), [60, 24, level * 4, 255], "red {red}");
+    }
+}
+
+#[test]
 fn lookup_sprites_update_blend_and_have_holes() {
     let h = Harness::new(64, 48);
     let table = |k: u8| TextureData {

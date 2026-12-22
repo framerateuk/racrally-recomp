@@ -73,6 +73,7 @@ struct Mat
 #define F_NOFOG    256
 #define F_LOOKUP   512   // Combine::Lookup: the texel is an index into the shade table layers asuint(env)
 #define F_BILINEAR 1024  // the game asks for bilinear filtering (Filter::Game)
+#define F_RAMP     2048  // Combine::Ramp: with F_LOOKUP, the row through the ramp in the first table layer's rows 32..39
 
 #define STATIC_BIT 0x80000000u
 
@@ -322,6 +323,11 @@ float4 ps_main(PsIn i) : SV_Target
             // whole row lies, the interpolation's rounding took pixels to the row before: they flickered in motion)
             uint row = min((uint)(i.color.r * (255.0 / 4.0) + 0.125), h - 1);
             uint4 tl = asuint(m.env);
+            if (m.flags & F_RAMP)
+            {
+                uint v = min((uint)(i.color.r * 511.0 + 0.125), 511);
+                row = min((uint)round(tex.Load(int4(v & 63, 32 + (v >> 6), tl.x, 0)).r * 255.0), 31);
+            }
             bool lin = (misc.z & V_LINEAR) != 0 || ((misc.z & V_GAME_FILTER) != 0 && (m.flags & F_BILINEAR) != 0);
             float2 tc = i.uv * float2(w, h);
             float4 st;
