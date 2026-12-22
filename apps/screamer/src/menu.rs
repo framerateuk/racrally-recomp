@@ -99,14 +99,14 @@ fn build_racrally(s: &Settings, crt: &sr_crt::SharedCrt) -> Menu {
     let mut m = build_for(s, crt, false);
     let keep = [
         "mode", "resolution", "aspect", "vsync", "show_fps", "input", "steer_dead_zone", "trigger_dead_zone", "steer_sensitivity", "steer_curve",
-        "pedal_curve",
+        "pedal_curve", "master", "music",
     ];
-    // (no sound yet)
-    m.tabs.retain(|t| t.title != "Audio");
+    // (no sound effects yet)
     for t in &mut m.tabs {
         match t.title.as_str() {
-            "Display" | "Controls" => t.rows.retain(|r| match r {
+            "Display" | "Controls" | "Audio" => t.rows.retain(|r| match r {
                 Row::Group { .. } => false,
+                Row::Section(title) => title != "Mixing",
                 Row::Item { item, .. } => keep.contains(&item.id.as_str()),
                 _ => true,
             }),
@@ -676,7 +676,7 @@ mod tests {
         let m = build_racrally(&Settings::default(), &sr_crt::CrtLive::new(Default::default(), None));
         assert!(m.layout_problems().is_empty(), "{:#?}", m.layout_problems());
         assert!(matches!(m.item("auto_first_gear").map(|i| &i.value), Some(Value::Choice { index: 1, .. })));
-        assert!(m.item("mode").is_some() && m.item("steer_dead_zone").is_some() && m.item("autopilot").is_none() && m.item("music").is_none());
+        assert!(m.item("mode").is_some() && m.item("steer_dead_zone").is_some() && m.item("autopilot").is_none() && m.item("music").is_some() && m.item("sfx").is_none());
     }
 
     #[test]

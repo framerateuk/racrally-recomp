@@ -1,6 +1,6 @@
 //! Network Q RAC Rally Championship (Magnetic Fields / Europress, 1996): `RAL.EXE`, "Rally 3.0.33 (16.9.96)",
 //! 1,376,927 bytes. A Watcom DOS/4GW program, mostly assembly, software-drawn (`crate::vga`: VESA 101h, banked, two
-//! pages flipped with 4F07h), Miles AIL sound and CD music. Stage 1: the picture, no sound
+//! pages flipped with 4F07h), Miles AIL sound and CD music. The picture and the CD music; no sound effects yet
 //! (games/windows/RAC Rally Championship Recomp/PLAN.md has the survey):
 //! * the clock: a Miles timer at 50 Hz (`1f59f`: tick counters, the driving, the sound channels) and the films' at
 //!   200 Hz (`1a2fb`); the timer functions of Miles go to the scheduler. The pictures are drawn as fast as they are
@@ -136,7 +136,7 @@ fn install_miles(m: &mut Machine) -> Result<(), String> {
     m.install_hook("AIL_release_timer_handle", 0x4cdc0, SHORT, timer_release)?;
     m.install_hook("AIL_startup", 0x46180, &[0x53, 0x56, 0x57, 0x55, 0x83, 0xec, 0x04], answer)?;
     m.install_hook("AIL_shutdown", 0x4e0b0, &[0x53, 0x56, 0x57, 0x55, 0x83, 0x3d], answer)?;
-    // (name, address, prologue, answer): no driver installs (1), so no samples; no CD music (handle 0)
+    // (name, address, prologue, answer): no driver installs (1), so no samples
     let silent: &[(&'static str, u32, &[u8], u32)] = &[
         ("AIL_set_preference", 0x4dea0, LONG, 0),
         ("AIL_install_DIG_INI", 0x4c980, LONG, 1),
@@ -156,22 +156,93 @@ fn install_miles(m: &mut Machine) -> Result<(), String> {
         ("AIL_minimum_sample_buffer_size", 0x4b090, SHORT, 1024),
         ("AIL_sample_buffer_ready", 0x4af90, LONG, u32::MAX), // none
         ("AIL_load_sample_buffer", 0x4aea0, SHORT, 0),
-        ("AIL_redbook_open", 0x476f0, LONG, 0),
-        ("AIL_redbook_close", 0x47640, SHORT, 0),
-        ("AIL_redbook_track_info", 0x471f0, SHORT, 0),
-        ("AIL_redbook_play", 0x46dd0, SHORT, 0),
-        ("AIL_redbook_stop", 0x46cd0, LONG, 0),
-        ("AIL_redbook_pause", 0x46bd0, LONG, 0),
-        ("AIL_redbook_resume", 0x46ad0, LONG, 0),
     ];
     for &(name, at, prologue, value) in silent {
         m.install_hook_arg(name, at, prologue, answer, value)?;
     }
+    m.install_hook("AIL_redbook_open", 0x476f0, LONG, cd_open)?;
+    m.install_hook("AIL_redbook_close", 0x47640, SHORT, cd_stop)?;
+    m.install_hook("AIL_redbook_track_info", 0x471f0, SHORT, cd_track_info)?;
+    m.install_hook("AIL_redbook_play", 0x46dd0, SHORT, cd_play)?;
+    m.install_hook("AIL_redbook_stop", 0x46cd0, LONG, cd_stop)?;
+    m.install_hook("AIL_redbook_pause", 0x46bd0, LONG, cd_pause)?;
+    m.install_hook("AIL_redbook_resume", 0x46ad0, LONG, cd_resume)?;
     Ok(())
 }
 
 fn answer(_: &mut Machine, f: &mut HookFrame, value: u32) -> HookResult {
     f.eax = value;
+    HookResult::Return(0)
+}
+
+// ---------------------------------------------------------------------------------------
+// The music: the CD's audio tracks (2-15), through Miles' redbook calls, on the runtime's CD player. The game
+// (`1f81e`) asks where a track lies and plays from there to its end, from track 10 on (the stages' music) to the end
+// of the disc. It never asks whether a track has ended: a finished one is followed by silence, as on DOS.
+
+/// Miles gives positions in milliseconds; a track ends 1 ms before the next one starts.
+fn lba_to_ms(lba: u32) -> u32 {
+    (lba as u64 * 1000).div_ceil(sr_disc::FRAMES_PER_SECOND as u64) as u32
+}
+
+fn ms_to_lba(ms: u32) -> u32 {
+    (ms as u64 * sr_disc::FRAMES_PER_SECOND as u64 / 1000) as u32
+}
+
+/// `AIL_redbook_open(drive)`: a handle (never looked into by the game), 0 without a CD that has music.
+fn cd_open(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
+    let tracks = m.vfs.disc.map_or(0, |d| d.tracks().iter().filter(|t| t.kind == sr_disc::TrackKind::Audio).count());
+    crate::info!("CD music: {tracks} audio tracks");
+    f.eax = (tracks > 0) as u32;
+    HookResult::Return(0)
+}
+
+/// `AIL_redbook_track_info(handle, track, &start, &end)`: 0 and 0 for a track the CD does not have.
+fn cd_track_info(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
+    let (number, start, end) = (f.stack(2), f.stack(3), f.stack(4));
+    let track = m.vfs.disc.and_then(|d| d.track(number as u8));
+    let (s, e) = track.map_or((0, 0), |t| (lba_to_ms(t.start), lba_to_ms(t.end()).saturating_sub(1)));
+    crate::debug!("CD music: track {number} = {s}..{e} ms");
+    for (at, v) in [(start, s), (end, e)] {
+        if at != 0 {
+            unsafe { mem::wr32(at, v) };
+        }
+    }
+    f.eax = 0;
+    HookResult::Return(0)
+}
+
+/// `AIL_redbook_play(handle, start, end)`
+fn cd_play(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
+    let (start, end) = (ms_to_lba(f.stack(2)), ms_to_lba(f.stack(3).saturating_add(1)));
+    if end > start {
+        m.cd.play(start, end - start);
+    }
+    f.eax = 0;
+    HookResult::Return(0)
+}
+
+/// Stopped for good (the CD player's first stop only pauses).
+fn cd_stop(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
+    m.cd.stop();
+    m.cd.stop();
+    f.eax = 0;
+    HookResult::Return(0)
+}
+
+fn cd_pause(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
+    if m.cd.is_playing() {
+        m.cd.stop();
+        crate::debug!("CD music: paused");
+    }
+    f.eax = 0;
+    HookResult::Return(0)
+}
+
+fn cd_resume(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
+    m.cd.resume();
+    crate::debug!("CD music: resumed");
+    f.eax = 0;
     HookResult::Return(0)
 }
 
@@ -400,4 +471,18 @@ fn gameport(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
     }
     f.eax = port;
     HookResult::Return(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cd_positions_survive_milliseconds() {
+        for lba in (0..400_000).step_by(7) {
+            assert_eq!(ms_to_lba(lba_to_ms(lba)), lba);
+            // a track's end, as the game hands it back
+            assert_eq!(ms_to_lba(lba_to_ms(lba).saturating_sub(1) + 1), lba);
+        }
+    }
 }

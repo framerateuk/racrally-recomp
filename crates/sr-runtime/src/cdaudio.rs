@@ -122,6 +122,10 @@ impl CdAudio {
         Some(pos)
     }
 
+    pub fn is_playing(&mut self) -> bool {
+        self.position().is_some()
+    }
+
     fn start_stream(&mut self, start: u32, end: u32) {
         self.pos.store(start, Ordering::Relaxed);
         if let (Some(a), Some(disc)) = (&self.audio, self.disc) {
