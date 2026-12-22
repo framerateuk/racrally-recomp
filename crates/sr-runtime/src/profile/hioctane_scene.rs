@@ -2163,7 +2163,8 @@ pub(super) fn cpu_render(sc: &SceneData, meshes: &[FrameMesh], v: &View, w: usiz
                         }
                         let iz = b0 * sp[0].2 + b1 * sp[1].2 + b2 * sp[2].2;
                         let z = (1.0 / iz) as f32;
-                        if z >= zb[y * w + x] {
+                        // (a blended surface: also over one just as near, as the renderer's test)
+                        if z > zb[y * w + x] || (z == zb[y * w + x] && !blended) {
                             continue;
                         }
                         let mut alpha = 1.0f32;

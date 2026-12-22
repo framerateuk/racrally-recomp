@@ -1402,6 +1402,52 @@ fn ramp_finds_the_shade_table_row() {
     }
 }
 
+/// RAC Rally's cars: solid, dust in front of them by depth, then the same surface again as a blended one: exactly the solid
+/// picture, on a slope too; dust after that stays.
+#[test]
+fn a_surface_painted_again_covers_what_was_blended_over_it() {
+    let h = Harness::new(64, 48);
+    let table = |k: u8| TextureData {
+        width: 64,
+        height: 64,
+        format: TexFormat::Rgba8,
+        pixels: (0..64u32 * 64).flat_map(|i| [k * 60, (i % 64) as u8 * 4, 90, 255]).collect(),
+        mipmaps: Mipmaps::None,
+        key: None,
+    };
+    let tile = TextureData { width: 64, height: 64, format: TexFormat::Intensity8, pixels: (0..64u32 * 64).map(|i| (i * 7 % 251) as u8).collect(), mipmaps: Mipmaps::None, key: None };
+    let white = TextureData { width: 64, height: 64, format: TexFormat::Rgba8, pixels: [255, 255, 255, 128].repeat(64 * 64), mipmaps: Mipmaps::None, key: None };
+    let solid = Material { combine: Combine::Lookup { table: 0 }, bilinear: true, ..Material::opaque(4) };
+    let scene = SceneData {
+        textures: vec![table(0), table(1), table(2), table(3), tile, white],
+        materials: vec![solid.clone(), Material { transparency: Material::blended(None, Blend::ALPHA).transparency, ..solid }, Material::blended(Some(5), Blend::ALPHA)],
+        ..Default::default()
+    };
+    let shot = |parts: &[u32]| {
+        let mut mesh = square(0, 0.0, 0.0, 0.0, 700.0, [0, 0, 0, 255]);
+        mesh.vertices.iter_mut().for_each(|v| v.pos[2] = v.pos[0] * 0.61 + v.pos[1] * 0.37);
+        let dust = square(2, 0.0, 0.0, -600.0, 4000.0, [255; 4]);
+        let (n, count) = (mesh.vertices.len() as u32, mesh.indices.len() as u32);
+        mesh.vertices.extend(dust.vertices);
+        mesh.indices.extend(dust.indices.iter().map(|i| i + n));
+        let end = mesh.indices.len() as u32;
+        mesh.ranges = parts.iter().map(|&material| MeshRange { material, indices: if material == 2 { count..end } else { 0..count } }).collect();
+        let frame = FrameData { views: vec![view()], meshes: vec![FrameMesh { origin: [0.0, 0.0, 1000.0], mesh: mesh.into(), kept: None, scenery: true }], ..Default::default() };
+        h.clear([0.0; 4]);
+        h.native(&scene, &frame, 0.0);
+        h.colors()
+    };
+    let (plain, dusty, again, over) = (shot(&[0]), shot(&[0, 2]), shot(&[0, 2, 1]), shot(&[0, 2, 1, 2]));
+    let points: Vec<(u32, u32)> = (4..44).flat_map(|y| (4..60).map(move |x| (x, y))).filter(|&(x, y)| h.color_at(&plain, x, y)[2] == 90).collect();
+    assert!(points.len() > 100, "{}", points.len());
+    for (x, y) in points {
+        let at = |c| h.color_at(c, x, y);
+        assert_ne!(at(&dusty), at(&plain), "{x}, {y}");
+        assert_eq!(at(&again), at(&plain), "{x}, {y}");
+        assert_eq!(at(&over), at(&dusty), "{x}, {y}");
+    }
+}
+
 #[test]
 fn lookup_sprites_update_blend_and_have_holes() {
     let h = Harness::new(64, 48);

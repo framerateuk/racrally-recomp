@@ -127,6 +127,8 @@ const CAR_KIND: u32 = 0x100960;
 const CAR_TAIL: u32 = 0x1009b0;
 const CAR_HEAD: u32 = 0x1009b4;
 const CAR_LEVEL: u32 = 0xee98c;
+/// Per car its section, for the drawing order.
+const CAR_SECTIONS: u32 = 0x1009dc;
 const SECTION_SHADE: u32 = 0x1028ca;
 /// Per slot (a car's 8 to 13: body, shadow, wheels): model, matrix; per matrix: the turn, the place.
 const CAR_MODELS: u32 = 0x100d60;
@@ -440,6 +442,7 @@ fn read_car(m: &Machine, car: u32, kind: u32) -> Option<(CarModel, &'static [u8]
 #[derive(Clone, Copy, Debug)]
 struct Car {
     kind: u32,
+    section: i32,
     /// Per part: model to world, rows of three with the place about the eye last (row vectors).
     parts: [[[f64; 3]; 4]; 6],
     /// The darkness table's row for its pictures, and for its flat sides and shadow.
@@ -472,6 +475,7 @@ fn read_car_state(m: &Machine) -> Option<Car> {
     let tail = g(CAR_TAIL);
     Some(Car {
         kind: g(CAR_KIND),
+        section: g(CAR_SECTIONS + 4 * (slot / 8)) as i32,
         parts,
         levels: [if section != 0 { section } else { level }, if fog && level <= 2 { 0 } else { level }],
         lights: [tail == 1, tail == 2, g(CAR_HEAD) == 1],
@@ -731,8 +735,11 @@ fn build(m: &Machine) -> Result<Built, String> {
     let combine = Combine::Lookup { table: car_table };
     let mut page = |px: Vec<u8>, bilinear: bool| {
         scene.textures.push(index_texture(256, 256, px));
-        scene.materials.push(Material { wrap: [Wrap::Clamp; 2], combine, bilinear, ..Material::opaque(scene.textures.len() as u32 - 1) });
-        scene.materials.len() as u32 - 1
+        let m = Material { wrap: [Wrap::Clamp; 2], combine, bilinear, ..Material::opaque(scene.textures.len() as u32 - 1) };
+        // (the second one: the same, painted in the blended surfaces' order, `puffs_and_cars`)
+        let again = Material { transparency: Material::blended(None, Blend::ALPHA).transparency, ..m.clone() };
+        scene.materials.extend([m, again]);
+        scene.materials.len() as u32 - 2
     };
     let flat = page((0..=0xffffu32).map(|i| i as u8).collect(), false);
     let mut cars: Vec<(u32, CarModel)> = Vec::new();
@@ -961,6 +968,9 @@ struct Puff {
     height: f64,
     id: u32,
     colour: [u8; 3],
+    section: i32,
+    /// Kind 1: drawn after its section's cars, the other before them.
+    smoke: bool,
 }
 
 /// The smoke to draw (`42b14`).
@@ -982,7 +992,8 @@ fn read_puffs(m: &Machine, section: i32, range: i32) -> Vec<Puff> {
                 let k = m.img.link(SMOKE_KINDS) + 8 * (rd8(m.img.link(GROUNDS) + 16 * ground) & 15);
                 (rd(k), rd(k + 4), (age + 16.0) / 16.0)
             };
-            Some(Puff { at: [2, 3, 4].map(|k| fx(f(k))), height, id, colour: if table == m.img.link(SMOKE_TABLE) { SMOKE } else { DUST } })
+            let colour = if table == m.img.link(SMOKE_TABLE) { SMOKE } else { DUST };
+            Some(Puff { at: [2, 3, 4].map(|k| fx(f(k))), height, id, colour, section: s as i32, smoke: kind == 1 })
         })
         .collect()
 }
@@ -1035,6 +1046,8 @@ struct Builder<'a> {
     vertices: Vec<Vertex>,
     /// Indices per material.
     lists: Vec<Vec<u32>>,
+    /// Blended surfaces, painted in this order after everything in `lists`: material, indices.
+    painted: Vec<(u32, Vec<u32>)>,
 }
 
 impl Builder<'_> {
@@ -1112,24 +1125,52 @@ impl Builder<'_> {
     }
 }
 
-fn puffs(w: &mut Builder, b: &Built) {
+/// When the game draws a car or puff (`334eb`, `3366e`; the greater, the later): the sections from far to near on both
+/// sides of the view's, in each the dust, the cars, the smoke; a car a section nearer than it is (`4006b`).
+fn when(view: i32, section: i32, car: bool, smoke: bool) -> (i32, i32) {
+    let s = if car { section - (section - view).signum() } else { section };
+    let turn = 2 * (s - view).abs() - (s > view) as i32;
+    (-turn, if car { 1 } else { 2 * smoke as i32 })
+}
+
+/// The smoke and dust, with the cars painted again in the game's order: what a car is drawn over does not show through
+/// it, wherever it is. (A car's own depth lets it through only where it is seen.) `cars`: their indices by material.
+fn puffs_and_cars(w: &mut Builder, b: &Built, cars: Vec<Vec<(u32, Vec<u32>)>>) {
+    enum What<'a> {
+        Puff([f64; 3], &'a Puff),
+        Car(Vec<(u32, Vec<u32>)>),
+    }
     let fs = w.fs;
-    let mut list: Vec<(f64, [f64; 3], &Puff)> = fs
-        .puffs
-        .iter()
-        .map(|p| {
-            let d: [f64; 3] = std::array::from_fn(|k| p.at[k] - fs.pos[k]);
-            (dot(&fs.rot[2], &d), d, p)
-        })
-        .filter(|p| p.0 > NEAR)
-        .collect();
-    list.sort_by(|a, b| b.0.total_cmp(&a.0));
-    for (z, d, p) in list {
-        let Some(&(_, mat, aspect)) = b.puffs.iter().find(|m| m.0 == p.id) else { continue };
-        let k = 1.0 - (SPRITE_PULL / z).min(0.25);
-        let from = w.vertices.len();
-        w.card(d.map(|v| v * k), p.height * aspect * k / 2.0, p.height * k, [0.0, 0.0, 1.0, 1.0], 255, mat);
-        w.vertices[from..].iter_mut().for_each(|v| v.color = [p.colour[0], p.colour[1], p.colour[2], 255]);
+    let mut list: Vec<((i32, i32), f64, What)> = Vec::new();
+    for p in &fs.puffs {
+        let d: [f64; 3] = std::array::from_fn(|k| p.at[k] - fs.pos[k]);
+        let z = dot(&fs.rot[2], &d);
+        if z > NEAR {
+            list.push((when(fs.section, p.section, false, p.smoke), z, What::Puff(d, p)));
+        }
+    }
+    if list.is_empty() {
+        return;
+    }
+    for (c, drawn) in fs.cars.iter().zip(cars) {
+        list.push((when(fs.section, c.section, true, false), dot(&fs.rot[2], &c.parts[0][3]), What::Car(drawn)));
+    }
+    list.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)));
+    for (_, z, what) in list {
+        match what {
+            // (over nothing yet: as it is)
+            What::Car(drawn) if !w.painted.is_empty() => w.painted.extend(drawn.into_iter().map(|(mat, list)| (mat + 1, list))),
+            What::Car(_) => {}
+            What::Puff(d, p) => {
+                let Some(&(_, mat, aspect)) = b.puffs.iter().find(|m| m.0 == p.id) else { continue };
+                let k = 1.0 - (SPRITE_PULL / z).min(0.25);
+                let from = w.vertices.len();
+                w.card(d.map(|v| v * k), p.height * aspect * k / 2.0, p.height * k, [0.0, 0.0, 1.0, 1.0], 255, mat);
+                w.vertices[from..].iter_mut().for_each(|v| v.color = [p.colour[0], p.colour[1], p.colour[2], 255]);
+                let drawn = std::mem::take(&mut w.lists[mat as usize]);
+                w.painted.push((mat, drawn));
+            }
+        }
     }
 }
 
@@ -1179,7 +1220,7 @@ fn drops(w: &mut Builder, b: &Built) {
         let d = std::array::from_fn(|k| fs.rot[0][k] * x + fs.rot[1][k] * y + fs.rot[2][k] * z);
         w.push(d, [u as f32, (rows as f64 * v / 480.0) as f32], 255)
     });
-    w.lists[b.drops.0 as usize].extend([ids[0], ids[1], ids[2], ids[0], ids[2], ids[3]]);
+    w.painted.push((b.drops.0, vec![ids[0], ids[1], ids[2], ids[0], ids[2], ids[3]]));
 }
 
 /// A car: every part nearer by `CAR_PULL` along the line of sight and smaller by as much (the same picture, above the
@@ -1238,7 +1279,7 @@ fn car(w: &mut Builder, b: &Built, c: &Car) {
 }
 
 fn world_mesh(b: &Built, fs: &FrameState) -> FrameMesh {
-    let mut w = Builder { fs, vertices: Vec::with_capacity(8192), lists: vec![Vec::new(); b.scene.materials.len()] };
+    let mut w = Builder { fs, vertices: Vec::with_capacity(8192), lists: vec![Vec::new(); b.scene.materials.len()], painted: Vec::new() };
     if let (Some(bd), Some(mat)) = (fs.backdrop, b.backdrop) {
         w.backdrop(bd, mat);
     }
@@ -1256,15 +1297,21 @@ fn world_mesh(b: &Built, fs: &FrameState) -> FrameMesh {
             }
         }
     }
-    fs.cars.iter().for_each(|c| car(&mut w, b, c));
+    let cars = fs.cars.iter().map(|c| {
+        let had: Vec<usize> = w.lists.iter().map(Vec::len).collect();
+        car(&mut w, b, c);
+        w.lists.iter().zip(had).enumerate().filter(|(_, (l, had))| l.len() > *had).map(|(i, (l, had))| (i as u32, l[had..].to_vec())).collect()
+    });
+    let cars = cars.collect();
     fall(&mut w, b);
-    puffs(&mut w, b);
+    puffs_and_cars(&mut w, b, cars);
     drops(&mut w, b);
     let mut mesh = Mesh { vertices: w.vertices, ..Default::default() };
-    for (i, list) in w.lists.into_iter().enumerate().filter(|(_, l)| !l.is_empty()) {
+    let solid = w.lists.into_iter().enumerate().map(|(i, l)| (i as u32, l));
+    for (material, list) in solid.chain(w.painted).filter(|(_, l)| !l.is_empty()) {
         let at = mesh.indices.len() as u32;
         mesh.indices.extend(list);
-        mesh.ranges.push(MeshRange { material: i as u32, indices: at..mesh.indices.len() as u32 });
+        mesh.ranges.push(MeshRange { material, indices: at..mesh.indices.len() as u32 });
     }
     FrameMesh { origin: fs.pos.map(|v| v * SCALE), mesh: std::sync::Arc::new(mesh), kept: None, scenery: true }
 }
@@ -1814,5 +1861,19 @@ mod tests {
         let mut behind = 0;
         f.section(5, &corners.map(|c| [c[0], c[1], -c[2]]), |_, _| behind += 1);
         assert_eq!(behind, 0);
+    }
+
+    /// `3366e`: the car over the dust of its own stretch and of the next one nearer, under what is nearer still.
+    #[test]
+    fn dust_and_cars_in_the_games_order() {
+        let (view, car) = (100, when(100, 105, true, false));
+        let dust = |s| when(view, s, false, false);
+        let smoke = |s| when(view, s, false, true);
+        assert!(dust(105) < car && smoke(105) < car && dust(104) < car && dust(110) < car);
+        assert!(smoke(104) > car && dust(103) > car && dust(100) > car);
+        // behind the view's section it is the other way round, and that side comes first
+        assert!(dust(95) < when(view, 95, true, false) && dust(97) > when(view, 95, true, false));
+        assert!(dust(95) < dust(105) && dust(105) < dust(96));
+        assert_eq!(when(view, view, true, false), (0, 1));
     }
 }
