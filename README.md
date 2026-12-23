@@ -1,8 +1,8 @@
-# RAC Rally Recomp
+# Network Q RAC Rally Championship
 
 **The 3D accelerated version we didn't get in 1996.**
 
-Network Q RAC Rally Championship with GPU rendering, high resolution, widescreen, 60 frames a second and new night
+The original PC game, with GPU rendering, high resolution, widescreen, 60 frames a second and new night
 lighting. No DOSBox, no emulator.
 
 <p align="center">
