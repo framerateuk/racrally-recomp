@@ -6,30 +6,18 @@ Network Q RAC Rally Championship with GPU rendering, high resolution, widescreen
 lighting. No DOSBox, no emulator.
 
 <p align="center">
-  <img src="assets/racrally/deck-snow-night.jpg" width="100%" alt="RAC Rally Recomp on the Steam Deck: a snowy night stage between tall trees, headlights on the road ahead, red light from the cars' rear lamps on the snow">
-</p>
-<p align="center"><em>A snow stage at night on the Steam Deck (1280 x 800), with the modern headlights.</em></p>
-
-<!-- MORE SCREENSHOTS: put the pictures in assets/racrally/ and take this block out of the comment.
-<p align="center">
-  <img src="assets/racrally/windows-ultrawide.jpg" width="100%" alt="...">
+  <img src="assets/racrally/windows-ultrawide.jpg" width="100%" alt="RAC Rally Recomp on Windows at 3840 x 1600: six rivals on a lakeside road under the hills, the instruments spread out to the sides">
 </p>
 <p align="center"><em>On Windows at 3840 x 1600 (21:9 ultrawide).</em></p>
 
 <p align="center">
-  <img src="assets/racrally/deck-day.jpg" width="49%" alt="...">
-  <img src="assets/racrally/deck-night.jpg" width="49%" alt="...">
+  <img src="assets/racrally/deck-snow-night.jpg" width="100%" alt="RAC Rally Recomp on the Steam Deck: a snowy night stage between tall trees, headlights on the road ahead, red light from the cars' rear lamps on the snow">
 </p>
-<p align="center"><em>On the Steam Deck (1280 x 800), by day and with the modern headlights.</em></p>
--->
+<p align="center"><em>A snow stage at night on the Steam Deck (1280 x 800), with the modern headlights.</em></p>
 
 **Network Q RAC Rally Championship** (Magnetic Fields / Europress, 1996) running natively on Windows 10 / 11 and on
 the Steam Deck. The game's own code runs directly on your processor, with a modern renderer, widescreen, high frame
 rates and controller support around it.
-
-This is a fork of [ScreamerRally-Recomp](https://github.com/Rick-Barber/ScreamerRally-Recomp), which does the same for
-Screamer Rally (1997). RAC Rally's engine has nothing in common with Screamer's, so it has its own profile in the
-runtime, and the Claude Renderer draws its stages from the game's own data. The original never had a 3D card version.
 
 > [!IMPORTANT]
 > No game files are included. You need your own Network Q RAC Rally Championship CD.
@@ -46,7 +34,6 @@ runtime, and the Claude Renderer draws its stages from the game's own data. The 
 - **Instruments spread out** to the sides of a wide screen, or centred as in 1996.
 - **60 frames a second, or your display's refresh rate**: the driving still runs at its original 50 steps a second, so the
   cars handle as they always did, with extra frames drawn in between for smooth motion.
-- **CRT shaders**, if you miss the old monitor.
 
 ### The lighting
 
@@ -59,14 +46,25 @@ The night stages were dark, with the headlights' glow falling off in visible ban
 
 The headlights can still be damaged, in all three: with both gone, you finish the stage in near darkness.
 
+### CRT emulation
+
+Miss the old monitor? The CRT tab in the settings turns the picture into that of a cathode-ray tube, scanlines, curved
+glass and all:
+
+- **108 RetroArch CRT shaders** (crt-royale, crt-geom, crt-guest-advanced, crt-lottes, newpixie and many more), through a
+  built-in port of [ShaderGlass](https://github.com/mausimus/ShaderGlass).
+- Works with the new renderer and with the original picture.
+- Every shader's own settings can be changed, with search, favourites and saved profiles.
+
 ### The controls
 
+- **Automatic 1st gear, no more sitting on the start line**: even with automatic gears, the original waits in neutral
+  until you press gear up, at every single start. Here you just accelerate after "Go!" and the car goes into 1st by
+  itself. It can be turned off.
 - **A pause menu**: press Menu (Start) while driving for *Resume*, *Settings* and *Retire from stage*. The original only
   had keys for this, and "Retire (y/n)" could not be answered from a controller.
 - **Controllers as they should be**: analogue steering and pedals, gears on the bumpers, camera on Y, and the menus on the
   D-pad, one option at a time. Already calibrated and set up from the first start.
-- **Automatic 1st gear**: with automatic gears the original still waits in neutral until you press gear up, at every start.
-  Here the car goes into 1st when you accelerate after "Go!". It can be turned off.
 - **A settings menu** in the game (F12, or View), which stops the stage while it is open.
 
 ### The rest
@@ -150,9 +148,11 @@ They are kept in `data\settings.ini` beside the program. If the game does not st
 
 ## How it works
 
-Everything in the [upstream project's description](docs/README-ScreamerRally-Recomp.md) applies: the original 32-bit DOS
-program is loaded unchanged and runs on the processor, while DOS, DOS/4GW and the PC's timers are reimplemented in Rust.
-RAC Rally adds:
+The game's original 32-bit DOS program is loaded unchanged and its code runs directly on your processor. What it expects
+around it is written anew in Rust: DOS and its memory, the PC's timers, the graphics card, the sound driver, the CD drive
+and the joystick. Nothing of the game itself is in this repository.
+
+The main parts for RAC Rally:
 
 - **Its own profile** (`crates/sr-runtime/src/profile/racrally.rs`): the game's clock, keyboard, joystick, CD check, menus
   and pause.
@@ -173,7 +173,7 @@ SR_GAME=racrally SR_ICON=racrally.ico cargo xwin build --release --target i686-p
 ```
 
 The program is `target/i686-pc-windows-msvc/release/ScreamerRally.exe`: rename it `RACRallyRecomp.exe`. The CRT shader
-library (`crt-shaders.pak`) is the upstream release's.
+library (`crt-shaders.pak`) is in the release zip.
 
 ## Legal
 
@@ -187,7 +187,7 @@ The code is released under the **GNU General Public License v3.0** ([LICENSE](LI
 ## Credits
 
 - **Magnetic Fields**, for the original game.
-- **Rick-Barber**, for [ScreamerRally-Recomp](https://github.com/Rick-Barber/ScreamerRally-Recomp), on which all of this
-  runs, and **Cyberbonzo** for its Proton fixes.
+- **Rick-Barber**, for [ScreamerRally-Recomp](https://github.com/Rick-Barber/ScreamerRally-Recomp), the runtime
+  this project is a fork of, and **Cyberbonzo** for its Proton fixes.
 - **mausimus**, for ShaderGlass, and the libretro shader authors (CRT emulation).
 - Developed with [Claude Code](https://claude.com/claude-code).
