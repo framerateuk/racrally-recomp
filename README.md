@@ -5,7 +5,12 @@
 Network Q RAC Rally Championship with GPU rendering, high resolution, widescreen, 60 frames a second and new night
 lighting. No DOSBox, no emulator.
 
-<!-- SCREENSHOTS: put the pictures in assets/racrally/ and take this block out of the comment.
+<p align="center">
+  <img src="assets/racrally/deck-snow-night.jpg" width="100%" alt="RAC Rally Recomp on the Steam Deck: a snowy night stage between tall trees, headlights on the road ahead, red light from the cars' rear lamps on the snow">
+</p>
+<p align="center"><em>A snow stage at night on the Steam Deck (1280 x 800), with the modern headlights.</em></p>
+
+<!-- MORE SCREENSHOTS: put the pictures in assets/racrally/ and take this block out of the comment.
 <p align="center">
   <img src="assets/racrally/windows-ultrawide.jpg" width="100%" alt="...">
 </p>
