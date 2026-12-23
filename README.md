@@ -26,7 +26,7 @@ rates and controller support around it.
 
 ### The picture
 
-- **The Claude Renderer**: the original drew everything in software and never had a 3D card version. Here the road,
+- **The Modern Renderer**: the original drew everything in software and never had a 3D card version. Here the road,
   scenery, cars, smoke, dust, rain and snow are drawn on the GPU (Direct3D 11) at your display's resolution, with
   bilinear filtering and render scaling.
 - **Widescreen**, at any aspect ratio up to ultrawide: you see more at the sides (Hor+), nothing is stretched. Rain and
@@ -158,7 +158,7 @@ The main parts for RAC Rally:
   and pause.
 - **Its sound** (`racrally_sound.rs`): Miles' sample functions replaced by a native mixer, the CD's tracks played from the
   image.
-- **The Claude Renderer for RAC Rally** (`racrally_scene.rs`, `racrally_hud.rs`): the stage, cars, weather and lights read
+- **The Modern Renderer for RAC Rally** (`racrally_scene.rs`, `racrally_hud.rs`): the stage, cars, weather and lights read
   from the game's memory and drawn on the GPU.
 - **The install done for the player** (`apps/screamer/src/rac_install.rs`).
 

@@ -1403,7 +1403,7 @@ fn sky(m: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
     let on = with_native(|n| {
         if n.last_world.is_none_or(|l| n.shown.wrapping_sub(l) > 30) {
             n.on = fake() || skip() || crate::native::frame::requested();
-            crate::info!("hio native: race start, {}", if n.on { "Claude Renderer" } else { "original software renderer" });
+            crate::info!("hio native: race start, {}", if n.on { "Modern Renderer" } else { "original software renderer" });
         }
         n.last_world = Some(n.shown);
         if !n.on {

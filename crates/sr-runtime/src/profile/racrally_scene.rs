@@ -1707,7 +1707,7 @@ fn stage_start(_: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
         let number = n.number;
         let uploaded = n.uploaded;
         *n = Native { on: fake() || crate::native::frame::requested(), frames, number, uploaded, ..Default::default() };
-        crate::info!("rac native: a stage starts, {}", if n.on { "Claude Renderer" } else { "original software renderer" });
+        crate::info!("rac native: a stage starts, {}", if n.on { "Modern Renderer" } else { "original software renderer" });
     });
     HookResult::Resume(tramp)
 }

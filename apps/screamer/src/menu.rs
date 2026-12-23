@@ -129,7 +129,7 @@ fn build_racrally(s: &Settings, crt: &sr_crt::SharedCrt) -> Menu {
                             "Night lighting",
                             &["Original (17 steps)", "Smooth", "Modern headlights"],
                             s.lighting as usize,
-                            "Claude Renderer. Smooth: the same light without bands. Modern: two real beams, red rear lights.",
+                            "Modern Renderer. Smooth: the same light without bands. Modern: two real beams, red rear lights.",
                         ));
                     }
                 }
@@ -138,9 +138,9 @@ fn build_racrally(s: &Settings, crt: &sr_crt::SharedCrt) -> Menu {
                         *row = top(choice(
                             "renderer",
                             "Renderer",
-                            &["Original (software)", "Claude Renderer"],
+                            &["Original (software)", "Modern Renderer"],
                             s.native_renderer as usize,
-                            "Original: the 1996 picture. Claude Renderer: cars and scenery at full resolution. Applies when a stage starts.",
+                            "Original: the 1996 picture. Modern Renderer: cars and scenery at full resolution. Applies when a stage starts.",
                         ));
                     }
                     if matches!(row, Row::Item { item, .. } if item.id == "frame_rate") {
@@ -149,7 +149,7 @@ fn build_racrally(s: &Settings, crt: &sr_crt::SharedCrt) -> Menu {
                             "Stage frame rate",
                             &["Original (50 steps a second)", "Interpolated (smooth)"],
                             s.interpolate as usize,
-                            "Claude Renderer: a frame at every display refresh, between the driving's 50 steps a second.",
+                            "Modern Renderer: a frame at every display refresh, between the driving's 50 steps a second.",
                         ));
                     }
                     if matches!(row, Row::Item { item, .. } if item.id == "hud") {
@@ -158,7 +158,7 @@ fn build_racrally(s: &Settings, crt: &sr_crt::SharedCrt) -> Menu {
                             "Instruments",
                             &["Original (centred)", "Spread out"],
                             s.hud_spread as usize,
-                            "Widescreen, Claude Renderer. Spread out: speed, times, mirror and rev counter at the sides of the screen.",
+                            "Widescreen, Modern Renderer. Spread out: speed, times, mirror and rev counter at the sides of the screen.",
                         ));
                     }
                 }
@@ -196,7 +196,7 @@ fn hioctane_graphics(s: &Settings) -> Vec<Row> {
             "Texture filtering",
             &["Sharp (nearest)", "Smooth (bilinear)"],
             matches!(s.filter, sr_render::Filter::Bilinear) as usize,
-            "Claude Renderer: nearest keeps the original texels crisp at any resolution; bilinear smooths them.",
+            "Modern Renderer: nearest keeps the original texels crisp at any resolution; bilinear smooths them.",
         )),
         top(number(
             "view_distance",
@@ -204,14 +204,14 @@ fn hioctane_graphics(s: &Settings) -> Vec<Row> {
             s.view_distance as i32,
             (100, 300, 50),
             "%",
-            "Claude Renderer: how far the track, craft and fog reach. 100% = the original game's view.",
+            "Modern Renderer: how far the track, craft and fog reach. 100% = the original game's view.",
         )),
         top(choice(
             "hud",
             "Race HUD",
             &["Original (centred)", "Spread out"],
             s.hud_spread as usize,
-            "Widescreen, Claude Renderer. Spread out: position, times, kills and map at the sides of the screen.",
+            "Widescreen, Modern Renderer. Spread out: position, times, kills and map at the sides of the screen.",
         )),
         section("Frame rate & VSync"),
         top(choice(
@@ -219,7 +219,7 @@ fn hioctane_graphics(s: &Settings) -> Vec<Row> {
             "Race frame rate",
             &["Original (the game's steps)", "Interpolated (smooth)"],
             s.interpolate as usize,
-            "Claude Renderer: extra frames between the game's steps (the game speed under Gameplay), shown one step later.",
+            "Modern Renderer: extra frames between the game's steps (the game speed under Gameplay), shown one step later.",
         )),
         sub(choice("fps_cap", "Frame rate limit", FPS_CAP_NAMES, fps_cap_index(s.fps_cap), "With VSync off and interpolated frames. VSync on: one frame per display refresh.")),
         top(choice("vsync", "VSync", ON_OFF, s.vsync as usize, "Off: no waiting for the display (may tear on screens without variable refresh).")),
@@ -228,9 +228,9 @@ fn hioctane_graphics(s: &Settings) -> Vec<Row> {
         top(choice(
             "renderer",
             "Renderer",
-            &["Original (software)", "Claude Renderer"],
+            &["Original (software)", "Modern Renderer"],
             s.native_renderer as usize,
-            "Original: the 1995 picture (4:3). Claude Renderer: widescreen, smooth. Applies when a race starts.",
+            "Original: the 1995 picture (4:3). Modern Renderer: widescreen, smooth. Applies when a race starts.",
         )),
     ]
 }
@@ -338,16 +338,16 @@ fn build_for(s: &Settings, crt: &sr_crt::SharedCrt, hioctane: bool) -> Menu {
                     top(choice(
                         "renderer",
                         "Renderer",
-                        &["Original (Glide)", "Claude Renderer"],
+                        &["Original (Glide)", "Modern Renderer"],
                         s.native_renderer as usize,
-                        "Claude Renderer: the world drawn by a new renderer from the game's own data. Applies from the next race.",
+                        "Modern Renderer: the world drawn by a new renderer from the game's own data. Applies from the next race.",
                     )),
                     sub(choice(
                         "camera_collision",
                         "Camera collision",
                         ON_OFF,
                         s.camera_collision as usize,
-                        "Claude Renderer: the chase cameras stay in front of walls instead of cutting through them.",
+                        "Modern Renderer: the chase cameras stay in front of walls instead of cutting through them.",
                     )),
                 ] },
         },

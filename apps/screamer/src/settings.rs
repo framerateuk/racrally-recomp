@@ -52,8 +52,8 @@ pub struct Settings {
     pub precise_geometry: bool,
     /// World visibility: 0 the game's lists, 1 extended.
     pub visibility: u8,
-    /// The world drawn by the Claude Renderer (the native renderer) instead of the game's
-    /// Glide drawing (`graphics.renderer = claude`, the default; `glide`: as in 1997).
+    /// The world drawn by the Modern Renderer (the native renderer) instead of the game's
+    /// Glide drawing (`graphics.renderer = modern`, the default; `glide`: as in 1997).
     pub native_renderer: bool,
     /// Native renderer: the chase cameras kept in front of walls (`graphics.camera_collision`,
     /// on by default; only the drawn camera changes).
@@ -75,7 +75,7 @@ pub struct Settings {
     pub game_speed: u32,
     /// RAC Rally: with automatic gears the accelerator engages 1st from neutral.
     pub auto_first_gear: bool,
-    /// Hi-Octane: how far the Claude Renderer draws, percent of the game's own distance (100..300).
+    /// Hi-Octane: how far the Modern Renderer draws, percent of the game's own distance (100..300).
     pub view_distance: u32,
     /// Hi-Octane: the race HUD's outer pieces at the sides of a widescreen view (off: all in the middle).
     pub hud_spread: bool,
@@ -320,7 +320,7 @@ impl Settings {
              interpolate = {}\n\
              ; with vsync off: at most this many frames per second (0 = no limit)\n\
              fps_cap = {}\n\
-             ; Hi-Octane: how far the Claude Renderer draws the track and what is on it, and where its fog lies,\n\
+             ; Hi-Octane: how far the Modern Renderer draws the track and what is on it, and where its fog lies,\n\
              ; in percent of the game's own distance: 100 (as in 1995) to 300 (default)\n\
              view_distance = {}\n\
              ; Hi-Octane, in a widescreen race: spread = the HUD's outer pieces at the sides of the view;\n\
@@ -343,10 +343,10 @@ impl Settings {
              ; in view; default) or original (the game's hand-made lists exactly, as in 1997: objects pop\n\
              ; up where the lists end)\n\
              visibility = {}\n\
-             ; claude: the Claude Renderer draws the world from the game's data (default); glide: the game\n\
+             ; modern: the Modern Renderer draws the world from the game's data (default); glide: the game\n\
              ; draws it as in 1997. Applies from the next race\n\
              renderer = {}\n\
-             ; Claude Renderer: the chase cameras stay in front of walls instead of cutting through them\n\
+             ; Modern Renderer: the chase cameras stay in front of walls instead of cutting through them\n\
              camera_collision = {}\n\
              \n\
              [audio]\n\
@@ -429,7 +429,7 @@ impl Settings {
             if self.max_detail { "maximum" } else { "original" },
             on_off(self.precise_geometry),
             ["original", "extended"][self.visibility.min(1) as usize],
-            if self.native_renderer { "claude" } else { "glide" },
+            if self.native_renderer { "modern" } else { "glide" },
             on_off(self.camera_collision),
             pct(self.master_volume),
             pct(self.music_volume),
@@ -608,7 +608,7 @@ impl Settings {
                 .is_some(),
                 "graphics.renderer" => match v.to_ascii_lowercase().as_str() {
                     "glide" | "original" => Some(false),
-                    "claude" | "native" => Some(true),
+                    "modern" | "claude" | "native" => Some(true),
                     _ => None,
                 }
                 .map(|b| s.native_renderer = b)
@@ -886,8 +886,9 @@ mod tests {
 
     #[test]
     fn renderer_switch() {
-        assert!(Settings::default().native_renderer, "the Claude Renderer is the default");
-        assert!(Settings::default().to_ini().contains("renderer = claude"));
+        assert!(Settings::default().native_renderer, "the Modern Renderer is the default");
+        assert!(Settings::default().to_ini().contains("renderer = modern"));
+        assert!(Settings::parse("[graphics]\nrenderer = claude\n").0.native_renderer, "the name of earlier versions");
         let (s, warn) = Settings::parse("[graphics]\nrenderer = glide\n");
         assert!(!s.native_renderer && warn.is_empty());
         assert!(s.to_ini().contains("renderer = glide"));
