@@ -1,8 +1,7 @@
-//! The first-run window: the game's logo, what the program needs, and a button that opens
+//! The first-run window: the game's name, what the program needs, and a button that opens
 //! Windows' folder picker. The folder the player picks is checked here (`firstrun::validate`
 //! through `check`): a problem is shown in the window, the game found is shown briefly and
-//! the window closes. Drawn with Direct2D and DirectWrite (sharp at any DPI), the logo
-//! decoded by WIC from the program itself.
+//! the window closes. Drawn with Direct2D and DirectWrite (sharp at any DPI).
 //!
 //! Enter: choose a folder; Esc or closing the window: quit (no game, nothing to run).
 
@@ -16,7 +15,6 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT, UpdateWindow};
-use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow};
@@ -27,14 +25,11 @@ use windows::core::w;
 
 use crate::firstrun::Found;
 
-/// The logo (the game's own, `assets/logo.png`).
-const LOGO: &[u8] = include_bytes!("../../../assets/logo.png");
-
 /// The client area in device-independent pixels.
 const W: f32 = 600.0;
 const H: f32 = 520.0;
 
-/// Colours (sRGB, 0..1): the background's gradient, text, the logo's orange for the main
+/// Colours (sRGB, 0..1): the background's gradient, text, orange for the main
 /// button, and the status line's kinds.
 const BG_TOP: [f32; 3] = [0.075, 0.082, 0.110];
 const BG_BOTTOM: [f32; 3] = [0.118, 0.129, 0.176];
@@ -82,7 +77,6 @@ struct Ui {
     hwnd: HWND,
     dpi: u32,
     target: Option<ID2D1HwndRenderTarget>,
-    logo: Option<ID2D1Bitmap>,
     d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
     status: Status,
@@ -130,20 +124,6 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
-/// The logo as a Direct2D bitmap (premultiplied BGRA from the PNG's straight RGBA).
-unsafe fn load_logo(rt: &ID2D1HwndRenderTarget) -> Option<ID2D1Bitmap> {
-    unsafe {
-        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-        let stream = wic.CreateStream().ok()?;
-        stream.InitializeFromMemory(LOGO).ok()?;
-        let dec = wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
-        let frame = dec.GetFrame(0).ok()?;
-        let conv = wic.CreateFormatConverter().ok()?;
-        conv.Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
-        rt.CreateBitmapFromWicBitmap(&conv, None).ok()
-    }
-}
-
 impl Ui {
     fn ensure_target(&mut self) {
         if self.target.is_some() {
@@ -165,7 +145,6 @@ impl Ui {
             presentOptions: D2D1_PRESENT_OPTIONS_NONE,
         };
         if let Ok(rt) = unsafe { self.d2d.CreateHwndRenderTarget(&props, &hprops) } {
-            self.logo = unsafe { load_logo(&rt) };
             self.target = Some(rt);
         }
     }
@@ -185,7 +164,7 @@ impl Ui {
         let Some(rt) = self.target.clone() else { return };
         unsafe {
             rt.BeginDraw();
-            // the background: a dark vertical gradient, a soft glow of the logo's orange
+            // the background: a dark vertical gradient, a soft orange glow
             let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: color(BG_TOP, 1.0) }, D2D1_GRADIENT_STOP { position: 1.0, color: color(BG_BOTTOM, 1.0) }];
             if let Ok(sc) = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
                 let p = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: windows_numerics::Vector2 { X: 0.0, Y: 0.0 }, endPoint: windows_numerics::Vector2 { X: 0.0, Y: H } };
@@ -205,14 +184,6 @@ impl Ui {
                     rt.FillRectangle(&rect(0.0, 0.0, W, 300.0), &b);
                 }
             }
-            // the logo
-            if let Some(logo) = &self.logo {
-                let size = logo.GetSize();
-                let lw = 430.0;
-                let lh = lw * size.height / size.width.max(1.0);
-                let x = (W - lw) / 2.0;
-                rt.DrawBitmap(logo, Some(&rect(x, 34.0, x + lw, 34.0 + lh)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
-            }
             let brush = |c: [f32; 3], a: f32| rt.CreateSolidColorBrush(&color(c, a), None).ok();
             let draw = |text: &str, f: &Option<IDWriteTextFormat>, r: D2D_RECT_F, c: [f32; 3]| {
                 if let (Some(f), Some(b)) = (f, brush(c, 1.0)) {
@@ -220,6 +191,7 @@ impl Ui {
                 }
             };
             let center = DWRITE_TEXT_ALIGNMENT_CENTER;
+            draw("Screamer Rally", &self.text_format(46.0, DWRITE_FONT_WEIGHT_BOLD, center), rect(0.0, 84.0, W, 150.0), ORANGE);
             draw("Where is your game?", &self.text_format(23.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, center), rect(0.0, 222.0, W, 256.0), TEXT);
             draw(
                 "Screamer Rally runs from your own copy of the original game. Choose the folder that holds it: the CD image (.mds, .cue or .iso, with the CD music) or the DOS game installed on disk.",
@@ -275,7 +247,6 @@ impl Ui {
             if rt.EndDraw(None, None).is_err() {
                 // the device was lost: made again at the next paint
                 self.target = None;
-                self.logo = None;
             }
         }
     }
@@ -485,7 +456,6 @@ unsafe fn window(note: Option<&str>, check: &mut dyn FnMut(&Path) -> Result<Foun
                 hwnd,
                 dpi,
                 target: None,
-                logo: None,
                 d2d,
                 dwrite,
                 status: note.map_or(Status::None, |n| Status::Note(n.into())),

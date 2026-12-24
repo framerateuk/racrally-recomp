@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="../assets/logo.png" alt="Screamer Rally" width="520">
+  <strong>Screamer Rally</strong>
 </p>
 
 <h3 align="center">The 1997 arcade rally classic, running natively on Windows 10 and 11</h3>

@@ -51,8 +51,7 @@ Screamer Rally for Windows $version
 
 This program is free software: you can redistribute it and/or modify it under the terms of
 the GNU General Public License version 3 (LICENSE.txt). It comes with no warranty.
-It contains no part of the original game: Screamer Rally and its logo (shown in the first-run
-window) are (c) 1997 Milestone / Virgin Interactive; you need your own copy of the game.
+It contains no part of the original game: Screamer Rally is (c) 1997 Milestone / Virgin Interactive; you need your own copy of the game.
 
 CRT emulation (the CRT tab) is a port of ShaderGlass, https://github.com/mausimus/ShaderGlass,
 Copyright (C) 2021-2025 mausimus (mausimus.net), GNU General Public License v3.0.
