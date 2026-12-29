@@ -173,6 +173,13 @@ fn build_racrally(s: &Settings, crt: &sr_crt::SharedCrt) -> Menu {
                         s.auto_first_gear as usize,
                         "Automatic gears: the accelerator engages 1st. Off: press gear up to leave neutral, as in 1996.",
                     )),
+                    top(choice(
+                        "steady_headlights",
+                        "Steady headlights",
+                        ON_OFF,
+                        s.steady_headlights as usize,
+                        "Damaged headlights get dimmer but do not flicker. Off: they flicker, as in 1996.",
+                    )),
                 ]
             }
             _ => {}
@@ -667,6 +674,10 @@ pub fn apply(ctx: &Context, menu: &mut Menu) {
                 s.auto_first_gear = index(menu, id) == 1;
                 sr_runtime::profile::racrally::set_auto_first(s.auto_first_gear);
             }
+            "steady_headlights" => {
+                s.steady_headlights = index(menu, id) == 1;
+                sr_runtime::profile::racrally::set_steady_lights(s.steady_headlights);
+            }
             "sim_rate" => {
                 s.simulation_rate = [33, 50, 25][index(menu, "sim_rate").min(2)];
                 sr_runtime::pacing::set_rate(s.simulation_rate);
@@ -728,6 +739,7 @@ mod tests {
         let m = build_racrally(&Settings::default(), &sr_crt::CrtLive::new(Default::default(), None));
         assert!(m.layout_problems().is_empty(), "{:#?}", m.layout_problems());
         assert!(matches!(m.item("auto_first_gear").map(|i| &i.value), Some(Value::Choice { index: 1, .. })));
+        assert!(matches!(m.item("steady_headlights").map(|i| &i.value), Some(Value::Choice { index: 1, .. })));
         assert!(m.item("renderer").is_some() && m.item("filter").is_some() && m.item("render_scale").is_some() && m.item("view_distance").is_none());
         assert!(matches!(m.item("frame_rate").map(|i| &i.value), Some(Value::Choice { index: 1, .. })) && m.item("fps_cap").is_some());
         assert!(matches!(m.item("lighting").map(|i| &i.value), Some(Value::Choice { index: 1, .. })));

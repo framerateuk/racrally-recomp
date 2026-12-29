@@ -908,6 +908,7 @@ fn main() -> ExitCode {
     sr_runtime::profile::racrally_scene::set_lighting(std::env::var("SR_RAC_LIGHTING").map_or(settings.lighting, |v| match v.as_str() { "modern" => 2, "smooth" => 1, _ => 0 }));
     sr_runtime::profile::hioctane_hud::set_spread(settings.hud_spread);
     sr_runtime::profile::racrally::set_auto_first(settings.auto_first_gear);
+    sr_runtime::profile::racrally::set_steady_lights(settings.steady_headlights);
         if let Some(script) = &args.keys {
             if let Err(e) = keyscript::spawn(script, sr_runtime::events::push_scancode) {
                 log::write(Level::Error, format_args!("--keys: {e}"));
@@ -1202,6 +1203,7 @@ fn main() -> ExitCode {
     sr_runtime::profile::racrally_scene::set_lighting(std::env::var("SR_RAC_LIGHTING").map_or(settings.lighting, |v| match v.as_str() { "modern" => 2, "smooth" => 1, _ => 0 }));
     sr_runtime::profile::hioctane_hud::set_spread(settings.hud_spread);
     sr_runtime::profile::racrally::set_auto_first(settings.auto_first_gear);
+    sr_runtime::profile::racrally::set_steady_lights(settings.steady_headlights);
     sr_runtime::visibility::set_mode(std::env::var("SR_VISIBILITY").ok().and_then(|v| v.parse().ok()).unwrap_or(settings.visibility));
     sr_runtime::conditions::set(std::env::var("SR_CONDITION").ok().and_then(|v| v.parse().ok()).unwrap_or(settings.conditions));
     sr_runtime::lod::set_forced(std::env::var("SR_DETAIL").map(|v| v != "0").unwrap_or(settings.max_detail));

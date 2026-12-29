@@ -75,6 +75,8 @@ pub struct Settings {
     pub game_speed: u32,
     /// RAC Rally: with automatic gears the accelerator engages 1st from neutral.
     pub auto_first_gear: bool,
+    /// RAC Rally: damaged headlights get dimmer but do not flicker.
+    pub steady_headlights: bool,
     /// Hi-Octane: how far the Modern Renderer draws, percent of the game's own distance (100..300).
     pub view_distance: u32,
     /// Hi-Octane: the race HUD's outer pieces at the sides of a widescreen view (off: all in the middle).
@@ -127,6 +129,7 @@ impl Default for Settings {
             simulation_rate: 33,
             game_speed: 22,
             auto_first_gear: true,
+            steady_headlights: true,
             view_distance: 300,
             hud_spread: true,
             lighting: 1,
@@ -380,6 +383,8 @@ impl Settings {
              game_speed = {}\n\
              ; RAC Rally: with automatic gears, the accelerator engages 1st from neutral (off: press gear up, as in 1996)\n\
              auto_first_gear = {}\n\
+             ; RAC Rally: damaged headlights get dimmer but do not flicker (off: they flicker, as in 1996)\n\
+             steady_headlights = {}\n\
              \n\
              [controller]\n\
              ; inputs: LX LY RX RY (stick axes), LX+ LX- LY+ ... (half axes), LT RT (triggers),\n\
@@ -442,6 +447,7 @@ impl Settings {
             self.simulation_rate,
             self.game_speed,
             on_off(self.auto_first_gear),
+            on_off(self.steady_headlights),
             sources(&p.steer),
             sources(&p.accelerate),
             sources(&p.brake),
@@ -588,6 +594,7 @@ impl Settings {
                 .is_some(),
                 "gameplay.game_speed" => num(15.0, 30.0).map(|x| s.game_speed = x as u32).is_some(),
                 "gameplay.auto_first_gear" => flag().map(|b| s.auto_first_gear = b).is_some(),
+                "gameplay.steady_headlights" => flag().map(|b| s.steady_headlights = b).is_some(),
                 "graphics.show_fps" => flag().map(|b| s.show_fps = b).is_some(),
                 "graphics.detail" => match v.to_ascii_lowercase().as_str() {
                     "maximum" | "max" | "high" => Some(true),

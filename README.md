@@ -139,6 +139,7 @@ They are kept in `data\settings.ini` beside the program. If the game does not st
   beams and red rear lights. *Original (17 steps)*: as in 1996.
 - **Instruments** (Graphics): spread out on a wide screen by default. *Original (centred)* keeps them in the middle.
 - **Automatic 1st gear** (Gameplay): on by default.
+- **Steady headlights** (Gameplay): on by default. Damaged headlights get dimmer, but do not flicker as in the original.
 
 ## Known limits
 

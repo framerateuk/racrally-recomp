@@ -137,6 +137,7 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
     }
     super::racrally_scene::install(m)?;
     m.install_observer("automatic gears: 1st from neutral", 0x2bdfe, auto_first)?;
+    m.install_observer("headlights: how bright with their damage", 0x28dcc, steady_lights)?;
     m.install_observer("settings file looked for", 0x19d83, settings_wanted)?;
     m.install_observer("driving: pause and retire keys", 0x2a7ba, driving_keys)?;
     m.install_observer("menus: joystick looked at", 0x1c154, menu_stick)?;
@@ -547,6 +548,43 @@ fn auto_first(m: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
     HookResult::Resume(tramp)
 }
 
+/// The settings' "Steady headlights" (Gameplay; read live).
+static STEADY_LIGHTS: AtomicBool = AtomicBool::new(true);
+
+pub fn set_steady_lights(on: bool) {
+    STEADY_LIGHTS.store(on, Relaxed);
+}
+
+/// How bright a car's headlights are (0..3) by the damage to its front (`+1B0h`).
+fn lights_by_damage(front: u32) -> u32 {
+    !front >> 30
+}
+
+/// Each driving step the game sets a car's headlights (`28da4`) by the damage to its front, then, by chance (an eighth of
+/// another damage, `+1ACh`: 6 times in a second at its worst), one lower for that step only: they flicker, and the
+/// damage stays from stage to stage in a championship. Here (`28dcc`: EBX is about to be stored) that one lower is
+/// undone; the dimming by the damage stays.
+/// `SR_RAC_FLICKER=1` (diagnostics): the worst flicker damage for every car, with a count in the log.
+fn steady_lights(_: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
+    static WORST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let level = lights_by_damage(unsafe { mem::rd32(f.edi + 0x1b0) });
+    let lower = f.ebx != level;
+    if STEADY_LIGHTS.load(Relaxed) {
+        f.ebx = level;
+    }
+    if *WORST.get_or_init(|| std::env::var_os("SR_RAC_FLICKER").is_some()) {
+        static COUNTS: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+        unsafe { mem::wr32(f.edi + 0x1ac, u32::MAX) };
+        COUNTS[1].fetch_add(lower as u32, Relaxed);
+        COUNTS[2].fetch_add((f.ebx != level) as u32, Relaxed);
+        let n = COUNTS[0].fetch_add(1, Relaxed) + 1;
+        if n % 1000 == 0 {
+            crate::info!("headlights: {n} looks, {} lower by chance, {} left so", COUNTS[1].load(Relaxed), COUNTS[2].load(Relaxed));
+        }
+    }
+    HookResult::Resume(tramp)
+}
+
 // ---------------------------------------------------------------------------------------
 // The joystick.
 
@@ -662,6 +700,12 @@ fn gameport(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `28da4`: both headlights below a quarter of damage, then one step darker each quarter.
+    #[test]
+    fn racrally_headlights_dim_with_damage() {
+        assert_eq!([0, 0x3fff_ffff, 0x4000_0000, 0x8000_0000, 0xc000_0000, u32::MAX].map(lights_by_damage), [3, 3, 2, 1, 0, 0]);
+    }
 
     #[test]
     fn first_settings_file() {
