@@ -24,7 +24,7 @@
 //! `SR_RAC_NATIVE=0`: off. `SR_RAC_CPU=DIR,FRAME[,FRAME...]` (diagnostics, headless): at those drawn frames the game's
 //! picture (`gameN.ppm`), the scene drawn on the CPU with the same view (`cpuN.ppm`) and the two together
 //! (`mixN.ppm`); with `SR_RAC_NATIVE=fake` the game draws its own world, to compare. `SR_RAC_WEATHER`: `weather`.
-//! `SR_RAC_LIGHTS=0..3`: the player's headlights, 0 = both broken. `SR_RAC_FALL=0..65536`: how much rain or snow falls. `SR_RAC_WIDE=N`: the mixed pictures as a widescreen
+//! `SR_RAC_LIGHTS=0..3`: the player's headlights, 0 = both broken. `SR_RAC_FALL=0..65536`: how much rain or snow falls. `SR_RAC_FOG=0..255`: how thick the fog is. `SR_RAC_WIDE=N`: the mixed pictures as a widescreen
 //! display shows them, N pixels wider on each side.
 
 use std::sync::Mutex;
@@ -925,19 +925,53 @@ fn curve(levels: &[u8]) -> Vec<f32> {
         .collect()
 }
 
+/// The game's fog levels by distance at its thinnest; `370ec` takes every so manieth for a thicker one.
+const FOG_LEVELS: u32 = 0xf8a04;
+
+/// `SR_RAC_FOG=0..255` (diagnostics): how thick the fog in full colour is all along the stage (the game's changes).
+fn fog_density() -> Option<u32> {
+    static ENV: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| std::env::var("SR_RAC_FOG").ok()?.parse().ok().filter(|&d| d <= 255))
+}
+
+/// `SHADE_OF` as `370ec` makes it, for a density.
+fn thick_fog(thinnest: &[u8], density: u32) -> Vec<u8> {
+    let step = (256 + 4 * density) as usize;
+    std::iter::repeat_n(0, 256).chain((0..768).map(|i| thinnest.get(i * step >> 8).copied().unwrap_or(16).min(16))).collect()
+}
+
+/// The fog in full colour, and its limit (as `Shade::limit`). The game's (`370ec`) is slow at first and has the last third
+/// of its levels in the last fifth of its reach: a wall. This one is a straight line from the eye through the game's own
+/// half fogged place (as thick on the whole), its last quarter easing out beyond the game's reach.
+/// None: the game's levels never get to the full fog.
+fn fog_curve(levels: &[u8]) -> Option<(f32, Vec<f32>)> {
+    const EASE: f32 = 12.0;
+    let reach = levels.iter().skip(256).position(|&l| l >= 16).filter(|&r| r > 0)? as f32;
+    // (half fogged: level 48 / 7 (`full_shade`), 0.59 of the reach in the game's table)
+    let slope = 48.0 / 7.0 / (0.59 * reach);
+    let end = (EASE + 2.0 * (16.0 - EASE)) / slope;
+    let limit = 256.0 + end;
+    let level = |d: f32| {
+        let l = d.max(0.0) * slope;
+        if l <= EASE { l } else { 16.0 - (16.0 - EASE) * (1.0 - (l - EASE) / (2.0 * (16.0 - EASE))).max(0.0).powi(2) }
+    };
+    Some((limit, (0..512).map(|k| level(k as f32 / 511.0 * limit - 256.0)).collect()))
+}
+
 /// The frame's shading in full colour. The game mixes its tables' colours so (`422b6`, `4272d`), then takes the nearest
 /// of its 256: night (`42240`): 1 1/2 times as bright at level 0, black at 16; fog (`42190`): an eighth of the fog's grey
-/// at level 0, all of it at 16.
+/// at level 0, all of it at 16. The fog's grey here is the sky's (`FrameState::clear`; the game's tables have A8A8A8h,
+/// darker: the farthest hills stood out against the sky).
 fn full_shade(fs: &FrameState) -> DistanceShade {
-    let (gain, far) = if fs.fog { ([224.0 / 256.0, 14.0 / 256.0], [168.0 / 255.0; 3]) } else { ([1.5, 24.0 / 256.0], [0.0; 3]) };
+    let (gain, far) = if fs.fog { ([224.0 / 256.0, 14.0 / 256.0], [16, 8, 0].map(|b| (fs.clear >> b & 255) as f32 / 255.0)) } else { ([1.5, 24.0 / 256.0], [0.0; 3]) };
     let base = DistanceShade { cone: 3, lights: [0.0, 0.0, 0.0, 1.0], scale: SCALE as f32, round: 0.0, limit: 1.0, curve: vec![0.0; 512], gain, far, beams: None };
     match (&fs.shade, &fs.curve) {
         (Some(s), Some(c)) => DistanceShade {
             cone: s.cone as u32,
             lights: s.lights.map(|v| v as f32),
             round: if s.cone == 0 { 0.0 } else { BEAM_ROUND },
-            limit: s.limit as f32,
-            curve: c.to_vec(),
+            limit: c.0,
+            curve: c.1.clone(),
             ..base
         },
         _ => base,
@@ -984,8 +1018,8 @@ struct FrameState {
     shade: Option<Shade>,
     /// The player's headlights, 0 (both broken) to 3.
     lamps: u8,
-    /// Its levels without steps (`curve`); it is the fog's.
-    curve: Option<std::sync::Arc<Vec<f32>>>,
+    /// Its limit and levels without steps (`curve`, `fog_curve`); it is the fog's.
+    curve: Option<std::sync::Arc<(f32, Vec<f32>)>>,
     fog: bool,
     /// The backdrop: its column at the view's middle, the horizon's row in the picture, its scale. None: `clear` only.
     backdrop: Option<(f64, f64, f64)>,
@@ -1165,7 +1199,11 @@ fn frame_state(m: &Machine, pal: &[[u8; 3]; 256]) -> FrameState {
     };
     let (section, range) = (g(SECTION_AT) as i32, range(g(RANGE) as i32));
     let shade = Shade::read(m);
-    let curve = shade.map(|s| std::sync::Arc::new(curve(unsafe { mem::slice(m.img.link(SHADE_OF), (s.limit as u32).clamp(1, 1023) + 1) })));
+    let curve = shade.map(|s| {
+        let levels = unsafe { mem::slice(m.img.link(SHADE_OF), (s.limit as u32).clamp(1, 1023) + 1) };
+        let thick = fog_density().filter(|_| weather == 6).map(|t| thick_fog(unsafe { mem::slice(m.img.link(FOG_LEVELS), 1024) }, t));
+        std::sync::Arc::new(Some(thick.as_deref().unwrap_or(levels)).filter(|_| weather == 6).and_then(fog_curve).unwrap_or_else(|| (s.limit as f32, curve(levels))))
+    });
     FrameState {
         kind: g(CAMERA_KIND),
         pos: [0, 4, 8].map(|k| fx(g(VIEW_POS + k))),
@@ -2437,12 +2475,35 @@ mod tests {
         assert!(curve(&[3; 300]).iter().all(|&l| l == 3.0));
     }
 
+    /// The game's fog (`370ec` on the table at `f8a04`): thinnest (a step of 1) and thick.
+    #[test]
+    fn racrally_the_fog_comes_evenly() {
+        let table = [(0, 0), (64, 1), (128, 2), (160, 3), (192, 4), (224, 5), (256, 6), (288, 7), (320, 8), (352, 9), (384, 10), (400, 11), (416, 12), (432, 13), (448, 14), (464, 15), (480, 16)];
+        for step in [1.0, 2.5, 4.98] {
+            let game = |d: f32| table.iter().rev().find(|t| t.0 as f32 <= d * step).unwrap().1;
+            let reach = (480.0f32 / step).ceil() as usize;
+            let levels: Vec<u8> = std::iter::repeat_n(0, 256).chain((0..reach + 252).map(|d| game(d as f32))).collect();
+            let (limit, c) = fog_curve(&levels).unwrap();
+            let at = |d: f32| {
+                let i = (256.0 + d).clamp(0.0, limit) / limit * 511.0;
+                let k = (i as usize).min(510);
+                c[k] + (c[k + 1] - c[k]) * (i - k as f32)
+            };
+            let r = reach as f32;
+            // clear at the eye, half fogged where the game is, all fog at the end and not before the game's
+            assert!(at(0.0) < 0.2 && (at(0.59 * r) - 48.0 / 7.0).abs() < 0.2 && at(r) < 13.0 && at(2.0 * r) == 16.0, "{step}");
+            // never thicker all at once: no tenth of the reach takes more than its even share
+            assert!((0..20).all(|k| (0.0..1.3).contains(&(at((k + 1) as f32 * 0.1 * r) - at(k as f32 * 0.1 * r)))), "{step}");
+        }
+        assert!(fog_curve(&[3; 300]).is_none() && fog_curve(&[16; 300]).is_none());
+    }
+
     /// (`fba10`, `fa910`: each colour mixed, then the nearest of the palette's: a stage's black to white.)
     #[test]
     fn racrally_full_colour_is_the_games_mix() {
         let mut fs = step(1.0, 0.0, 2.0);
         fs.shade = Some(Shade { limit: 508.0, cone: 1, lights: [0.0; 4] });
-        fs.curve = Some(std::sync::Arc::new(curve(&night())));
+        fs.curve = Some(std::sync::Arc::new((508.0, curve(&night()))));
         let d = full_shade(&fs);
         let colour = |d: &DistanceShade, level: f32| {
             let v = DistanceShade::flat(level);
@@ -2453,8 +2514,9 @@ mod tests {
         let l = [(0.0, 6.0), (60.0, 6.0), (0.0, 250.0)].map(|(x, z)| d.level_at(x, z));
         assert!(l[0] < 0.8 && l[1] > 14.0 && l[2] > 14.5, "{l:?}");
         assert_eq!(d.shaded([1.0, 0.0, 0.0], true, [0.0; 3], [0.0; 3], [0.0; 3]), [1.0, 0.0, 0.0]);
-        fs.fog = true;
-        assert_eq!(colour(&full_shade(&fs), 16.0), [659; 3]);
+        // the fog's end is the sky's colour
+        (fs.fog, fs.clear) = (true, 0xb6b6b6);
+        assert_eq!(colour(&full_shade(&fs), 16.0), [714; 3]);
         // by day nothing by its place, a car under trees still
         (fs.fog, fs.shade) = (false, None);
         let d = full_shade(&fs);
