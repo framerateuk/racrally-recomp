@@ -106,6 +106,7 @@ The first time it runs, the program installs the game into a folder named `RALLY
 is interrupted, just run it again.
 
 **Keep the CD image:** the game looks for its CD, and the music is played from it. An `.iso` works too, but has no music.
+The music tracks have to be raw (`.bin`) or `.wav`: from a copy with MP3, OGG or FLAC tracks there is no music.
 
 If you have the game installed already, put its `RALLYC` folder beside the program instead, with the CD image: the
 settings and records in it are taken over.

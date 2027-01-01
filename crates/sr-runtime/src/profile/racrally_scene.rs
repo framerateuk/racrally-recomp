@@ -126,6 +126,10 @@ const CAR_SHADOW: u32 = 0x37745;
 const CAR_SHADOW_RET: u32 = 0x37775;
 const CAR_BODY: u32 = 0x37812;
 const CAR_BODY_RET: u32 = 0x379b0;
+/// In `412b3`: `cmp edx, [ee974]`, edx the car's place in the shading: past it the game leaves the car out. And what
+/// follows for a car that is drawn.
+const CAR_LIMIT: u32 = 0x4141e;
+const CAR_WITHIN: u32 = 0x4142a;
 /// The car being drawn: its number x 8, type, tail lights (1 = brakes, 2 = on), headlights, darkness, its section's.
 const CAR_SLOT: u32 = 0x100c9c;
 const CAR_KIND: u32 = 0x100960;
@@ -135,13 +139,14 @@ const CAR_LEVEL: u32 = 0xee98c;
 /// Per car its section, for the drawing order.
 const CAR_SECTIONS: u32 = 0x1009dc;
 const SECTION_SHADE: u32 = 0x1028ca;
-/// Per slot (a car's 8 to 13: body, shadow, wheels): model, matrix; per matrix: the turn, the place.
-const CAR_MODELS: u32 = 0x100d60;
+/// Per type the models of its parts (body, shadow, wheels; 8 places each): all of them are there in every stage.
+const TYPES: u32 = 6;
+const TYPE_MODELS: u32 = 0x100ca0;
+/// Per slot (a car's 8 to 13: body, shadow, wheels): matrix; per matrix: the turn, the place.
 const CAR_MATRICES: u32 = 0x100e80;
 const MODEL_TURNS: u32 = 0xee5bc;
 const MODEL_PLACES: u32 = 0xee5d8;
-/// Per car its type; per type: the pages, the pictures with lights on, the body's sides next to the wheels.
-const CAR_TYPES: u32 = 0x100a5c;
+/// Per type the pages, the pictures with lights on, the body's sides next to the wheels.
 const CAR_PAGES: u32 = 0x8bd9c;
 const CAR_LIGHTS: [u32; 3] = [0x100632, 0x10064a, 0x100662];
 const CAR_PANELS: [u32; 2] = [0xff95a, 0xff972];
@@ -211,6 +216,7 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
     m.install_observer("rac native: a stage starts", STAGE_START, stage_start)?;
     m.install_observer("rac native: backdrop (the key under the native view)", BACKDROP_AT, backdrop)?;
     m.install_observer("rac native: a quad in the dark", DARK_QUAD, dark_quad)?;
+    m.install_observer("rac native: a car far off in the fog", CAR_LIMIT, car_limit)?;
     m.install_observer("rac native: a car's shadow", CAR_SHADOW, car_shadow)?;
     m.install_observer("rac native: a car's body and wheels", CAR_BODY, car_body)?;
     m.install_observer("rac native: main view drawn", VIEW_DONE, view_done)?;
@@ -468,8 +474,8 @@ fn car_part(d: &[u8], page: &[u8]) -> Option<Vec<CarQuad>> {
         .collect()
 }
 
-/// The model of car `car`'s type (its pages' materials still to come), and its pages.
-fn read_car(m: &Machine, car: u32, kind: u32) -> Option<(CarModel, &'static [u8])> {
+/// The model of a type of car (its pages' materials still to come), and its pages.
+fn read_car(m: &Machine, kind: u32) -> Option<(CarModel, &'static [u8])> {
     let g = |a: u32| rd(m.img.link(a));
     let at = g(CAR_PAGES + 4 * kind);
     if !mem::readable(at, 3 << 16) {
@@ -478,7 +484,7 @@ fn read_car(m: &Machine, car: u32, kind: u32) -> Option<(CarModel, &'static [u8]
     let pages = unsafe { mem::slice(at, 3 << 16) };
     let mut c = CarModel { wheel: if kind == 3 { [0, 1] } else { [1, 0] }, ..Default::default() };
     for (k, part) in c.parts.iter_mut().enumerate() {
-        let model = g(CAR_MODELS + 4 * (8 * car + 8 + k as u32));
+        let model = g(TYPE_MODELS + 4 * (8 * kind + k as u32));
         let len = (0..16).map(|k| 0x10000 >> k).find(|&n| mem::readable(model, n))?;
         *part = car_part(unsafe { mem::slice(model, len) }, pages)?;
     }
@@ -814,12 +820,10 @@ fn build(m: &Machine) -> Result<Built, String> {
     };
     let flat = page((0..=0xffffu32).map(|i| i as u8).collect(), false);
     let mut cars: Vec<(u32, CarModel)> = Vec::new();
-    for car in 0..8 {
-        let kind = rd(l(CAR_TYPES) + 4 * car);
-        if kind > 5 || cars.iter().any(|c| c.0 == kind) {
-            continue;
-        }
-        let (mut c, px) = read_car(m, car, kind).ok_or(format!("car {car} (type {kind}) not understood"))?;
+    // every type, not only those of the cars that are here now: against others the game takes a rival left far behind or
+    // ahead out of the race and brings in another, of any type (`2af36`, `2b039`)
+    for kind in 0..TYPES {
+        let (mut c, px) = read_car(m, kind).ok_or(format!("car type {kind} not understood"))?;
         c.pages = std::array::from_fn(|k| page(px[k << 16..(k + 1) << 16].to_vec(), true));
         cars.push((kind, c));
     }
@@ -1641,10 +1645,19 @@ fn drops(w: &mut Builder, b: &Built) {
     w.painted.push((b.drops.0, vec![ids[0], ids[1], ids[2], ids[0], ids[2], ids[3]]));
 }
 
+/// Nothing is to be seen at `at` (from the eye) for the fog.
+fn lost_in_fog(f: &DistanceShade, rot: &[[f64; 3]; 3], at: &[f64; 3]) -> bool {
+    f.cone < 3 && f.level_at(dot(&rot[0], at) as f32, dot(&rot[2], at) as f32) > 15.9
+}
+
 /// A car: every part nearer by `CAR_PULL` along the line of sight and smaller by as much (the same picture, above the
 /// ground it stands in), the wheels' faces a little more, over the body's sides.
 fn car(w: &mut Builder, b: &Built, c: &Car) {
     let Some((_, model)) = b.cars.iter().find(|m| m.0 == c.kind) else { return };
+    // (its lights are never fogged: without the car, two specks in the grey)
+    if w.fs.fog && w.full.is_some_and(|f| lost_in_fog(f, &w.fs.rot, &c.parts[0][3])) {
+        return;
+    }
     let turn = |m: &[[f64; 3]; 4], v: &[f64; 3]| std::array::from_fn::<f64, 3, _>(|k| v[0] * m[0][k] + v[1] * m[1][k] + v[2] * m[2][k]);
     let place = |m: &[[f64; 3]; 4], v: &[f64; 3]| {
         let d = turn(m, v);
@@ -1803,6 +1816,9 @@ struct Native {
     rows_sent: bool,
     /// The cars of the main view being drawn.
     cars: Vec<Car>,
+    /// The car whose shadow's turn it was is the game's to draw (`car_shadow`); the log has had a line about one.
+    by_game: bool,
+    told: bool,
     /// Its sections with rain or snow.
     fall: Vec<u32>,
     /// It is all white (`WHITE_VIEW`).
@@ -2021,21 +2037,42 @@ fn dark_quad(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
     HookResult::Resume(tramp)
 }
 
-/// A car of the main view, its matrices made: kept for the native view, and not drawn by the game.
+/// A car of the main view in fog, past the place where the game's is complete: the game leaves it out. The fog in full
+/// colour lets see further (`fog_curve`), so it is drawn here as well, until `car` finds it all in the fog.
+fn car_limit(m: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
+    let g = |a: u32| rd(m.img.link(a));
+    let past = f.edx as i32 >= g(SHADE_LIMIT) as i32;
+    if past && g(WEATHER) == 6 && LIGHTING.load(std::sync::atomic::Ordering::Relaxed) > 0 && with_native(|n| n.swapped) {
+        f.edx = g(SHADE_LIMIT);
+        return HookResult::Resume(m.img.link(CAR_WITHIN));
+    }
+    HookResult::Resume(tramp)
+}
+
+/// A car of the main view, its matrices made: kept for the native view, and not drawn by the game. One the native view
+/// cannot draw is left to the game: in its own resolution, but there.
 fn car_shadow(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
     let mm: &Machine = m;
     let skip = with_native(|n| {
-        if n.built.is_none() || rd(mm.img.link(IN_MIRROR)) != 0 {
-            return false;
+        let Some(b) = n.built.as_ref().filter(|_| rd(mm.img.link(IN_MIRROR)) == 0) else { return false };
+        match read_car_state(mm).filter(|c| b.cars.iter().any(|t| t.0 == c.kind)) {
+            Some(c) => n.cars.push(c),
+            None => {
+                n.by_game = n.swapped;
+                if !std::mem::replace(&mut n.told, true) {
+                    crate::warn!("rac native: car {} (type {}) left to the game", rd(mm.img.link(CAR_SLOT)) / 8, rd(mm.img.link(CAR_KIND)));
+                }
+                return false;
+            }
         }
-        n.cars.extend(read_car_state(mm));
         n.swapped
     });
     HookResult::Resume(if skip { m.img.link(CAR_SHADOW_RET) } else { tramp })
 }
 
 fn car_body(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
-    HookResult::Resume(if with_native(|n| n.swapped) { m.img.link(CAR_BODY_RET) } else { tramp })
+    let skip = with_native(|n| !std::mem::take(&mut n.by_game) && n.swapped);
+    HookResult::Resume(if skip { m.img.link(CAR_BODY_RET) } else { tramp })
 }
 
 /// The main view is drawn: the game's own pictures back, the frame's native view made.
@@ -2642,6 +2679,22 @@ mod tests {
         let d = full_shade(&fs);
         assert_eq!(d.shaded([0.4, 0.2, 0.1], false, [1.0; 3], [0.0; 3], [0.0; 3]), [0.4, 0.2, 0.1]);
         assert_eq!(colour(&d, 8.0), [300, 150, 75]);
+    }
+
+    /// Where the game's fog is complete a car is still to be seen in ours, and it goes when there is nothing left of it.
+    #[test]
+    fn racrally_cars_go_in_the_fog_not_before_it() {
+        for reach in [97.0f32, 192.0, 480.0] {
+            let (limit, curve) = fog_curve(reach);
+            let f = DistanceShade { cone: 0, lights: [0.0, 0.0, 0.0, 1.0], scale: SCALE as f32, round: 0.0, limit, curve, gain: [224.0 / 256.0, 14.0 / 256.0], far: [0.7; 3], beams: None };
+            let rot = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+            let lost = |reaches: f32| lost_in_fog(&f, &rot, &[3.0, 0.0, (reach * reaches) as f64]);
+            assert!(!lost(0.1) && !lost(1.0) && !lost(2.5), "{reach}");
+            assert!(lost(FOG_END) && lost(FOG_END + 1.0), "{reach}");
+        }
+        // by day there is no fog to be lost in
+        let day = DistanceShade { cone: 3, limit: 1.0, curve: vec![0.0; 512], ..full_shade(&step(0.0, 0.0, 1.0)) };
+        assert!(!lost_in_fog(&day, &[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], &[0.0, 0.0, 9000.0]));
     }
 
     /// Two beams from the front of the car as it stands, one lamp lost at a time.

@@ -555,6 +555,9 @@ pub fn boot(mut cfg: Config) -> Result<u32, String> {
         };
         (Some(disc), vfs, exe)
     };
+    for n in disc.map_or(&[][..], |d| d.notes()) {
+        crate::warn!("CD image: {n}");
+    }
     let hash = sr_disc::sha256::hex(&sr_disc::sha256::sha256(&exe));
     let profile = profile::find(&hash).ok_or_else(|| {
         // (Hi-Octane: the CD's own program, 10 Jun 1995, without Bullfrog's revision)

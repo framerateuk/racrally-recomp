@@ -94,7 +94,7 @@ impl Descriptor {
             if let Some(n) = self.entries.get(i + 1).filter(overlaps) {
                 return format_err(format!("track {} overlaps track {}", e.point, n.point));
             }
-            segments.push(Segment { start: e.start, count, file: 0, offset: e.offset, stride: RAW_SECTOR as u32 });
+            segments.push(Segment { start: e.start, count, file: 0, offset: e.offset, stride: RAW_SECTOR as u32, audio: e.mode == 0xa9 });
         }
         let last = segments.last().expect("at least one track");
         let total_sectors = last.start + last.count;
