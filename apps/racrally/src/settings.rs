@@ -5,9 +5,9 @@
 //! is created with all defaults and comments on first run.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use sr_input::{PadSettings, Source, parse_sources};
+use sr_input::PadSettings;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputMode {
@@ -19,12 +19,6 @@ pub enum InputMode {
 
 #[derive(Clone)]
 pub struct Settings {
-    /// The player's game (`[game] path`): the CD image (`.mds`, `.cue`, `.iso`) or the folder
-    /// of the DOS game installed without its CD; asked for at the first start.
-    pub game: Option<PathBuf>,
-    /// Games remembered by earlier versions (`disc`, `disc_italian`, `disc_english`): tried
-    /// when `game` is not set (`firstrun::choose`), never written back.
-    pub earlier_games: Vec<PathBuf>,
     pub window: sr_render::window::WindowMode,
     /// Windowed client size.
     pub width: u32,
@@ -36,52 +30,31 @@ pub struct Settings {
     pub aspect: sr_render::Aspect,
     /// The 3D scene drawn at this percentage of the screen's resolution (50-200).
     pub render_scale: u32,
-    /// The menus' 3D scenes widen too (2D pictures keep black sides).
-    pub wide_menus: bool,
     pub filter: sr_render::Filter,
     pub vsync: bool,
     pub interpolate: bool,
     pub fps_cap: u32,
-    /// Hidden surfaces by depth buffer (on) or by the game's polygon sorting (off).
-    pub depth_buffer: bool,
     /// Frame rate counter in a corner of the screen.
     pub show_fps: bool,
-    /// Every object at its highest detail level (the game lowers it with distance).
-    pub max_detail: bool,
-    /// 3D vertices at their exact screen positions (the game rounds to its 640 x 400 grid).
-    pub precise_geometry: bool,
-    /// World visibility: 0 the game's lists, 1 extended.
-    pub visibility: u8,
-    /// The world drawn by the Modern Renderer (the native renderer) instead of the game's
-    /// Glide drawing (`graphics.renderer = modern`, the default; `glide`: as in 1997).
+    /// The stages drawn by the Modern Renderer instead of the game itself (`graphics.renderer = modern`, the default;
+    /// `original`: as in 1996).
     pub native_renderer: bool,
-    /// Native renderer: the chase cameras kept in front of walls (`graphics.camera_collision`,
-    /// on by default; only the drawn camera changes).
-    pub camera_collision: bool,
     pub master_volume: f32,
     pub music_volume: f32,
     pub sfx_volume: f32,
-    /// Sound effects mixed as the original driver (11025 Hz) instead of at the full rate.
+    /// Sound effects mixed at the original driver's rate (22050 Hz) instead of at the full rate.
     pub original_mixing: bool,
     pub input: InputMode,
-    pub menu_buttons: bool,
-    pub unlock_all: bool,
-    /// The races' condition (`gameplay.conditions`): 0 the game's choice (night and fog in
-    /// some championship stages), 1 day, 2 night, 3 fog, 4 no fog (`sr_runtime::conditions`).
-    pub conditions: u8,
-    /// Simulation steps per second (25, 33 or 50).
-    pub simulation_rate: u32,
-    /// Hi-Octane: race steps per second (15..30; the game has no clock, its speed is its frame rate).
-    pub game_speed: u32,
-    /// RAC Rally: with automatic gears the accelerator engages 1st from neutral.
+    /// Automatic gears; None: not in the file yet (an earlier version's), taken from the game's own settings
+    /// (`prepare_racrally`).
+    pub automatic_gears: Option<bool>,
+    /// With automatic gears the accelerator engages 1st from neutral.
     pub auto_first_gear: bool,
-    /// RAC Rally: damaged headlights get dimmer but do not flicker.
+    /// Damaged headlights get dimmer but do not flicker.
     pub steady_headlights: bool,
-    /// Hi-Octane: how far the Modern Renderer draws, percent of the game's own distance (100..300).
-    pub view_distance: u32,
-    /// Hi-Octane: the race HUD's outer pieces at the sides of a widescreen view (off: all in the middle).
+    /// The instruments' outer pieces at the sides of a widescreen view (off: all in the middle).
     pub hud_spread: bool,
-    /// RAC Rally: the night's and fog's shading in full colour (`graphics.lighting`).
+    /// The night's and fog's shading in full colour (`graphics.lighting`).
     /// 0 original, 1 smooth, 2 modern headlights.
     pub lighting: u8,
     pub pad: PadSettings,
@@ -97,40 +70,27 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        let s = Settings {
-            game: None,
-            earlier_games: Vec::new(),
-            window: sr_render::window::WindowMode::Windowed,
+        Settings {
+            window: sr_render::window::WindowMode::Borderless,
             width: 1280,
             height: 960,
             exclusive_resolution: None,
             aspect: sr_render::Aspect::Auto,
             render_scale: 100,
-            wide_menus: true,
-            filter: sr_render::Filter::Nearest,
+            filter: sr_render::Filter::Bilinear,
             vsync: true,
             interpolate: true,
             fps_cap: 0,
-            depth_buffer: true,
             show_fps: false,
-            max_detail: true,
-            precise_geometry: true,
-            visibility: 1,
             native_renderer: true,
-            camera_collision: true,
             master_volume: 1.0,
             music_volume: 1.0,
             sfx_volume: 1.0,
             original_mixing: true,
             input: InputMode::Auto,
-            menu_buttons: true,
-            unlock_all: false,
-            conditions: 0,
-            simulation_rate: 33,
-            game_speed: 22,
+            automatic_gears: None,
             auto_first_gear: true,
             steady_headlights: true,
-            view_distance: 300,
             hud_spread: true,
             lighting: 1,
             pad: PadSettings::default(),
@@ -138,31 +98,12 @@ impl Default for Settings {
             crt_favorites: Vec::new(),
             crt_recent: Vec::new(),
             crt_params: BTreeMap::new(),
-        };
-        if crate::SCREAMER2 || crate::HIOCTANE_BUILD || crate::RACRALLY_BUILD { screamer2_defaults(s) } else { s }
+        }
     }
-}
-
-/// The Screamer 2 build's defaults (tested on the Deck, 18 Dec 2026): no depth buffer (the game
-/// sorts its polygons; with one the smoke and grass puffs sank into the ground), bilinear
-/// filtering as on a Voodoo card, borderless fullscreen.
-fn screamer2_defaults(mut s: Settings) -> Settings {
-    s.depth_buffer = false;
-    s.filter = sr_render::Filter::Bilinear;
-    s.window = sr_render::window::WindowMode::Borderless;
-    s
-}
-
-fn sources(v: &[Source]) -> String {
-    v.iter().map(Source::name).collect::<Vec<_>>().join(",")
 }
 
 fn on_off(b: bool) -> &'static str {
     if b { "on" } else { "off" }
-}
-
-fn path(p: &Option<PathBuf>) -> String {
-    p.as_ref().map(|d| d.display().to_string()).unwrap_or_default()
 }
 
 /// `desktop` (or empty) or `WIDTHxHEIGHT@HZ` (spaces allowed, `Hz` optional).
@@ -277,8 +218,7 @@ impl Settings {
         let p = &self.pad;
         let filter = match self.filter {
             sr_render::Filter::Nearest => "nearest",
-            sr_render::Filter::Bilinear => "bilinear",
-            sr_render::Filter::Game => "game",
+            _ => "bilinear",
         };
         let input = match self.input {
             InputMode::Auto => "auto",
@@ -286,13 +226,8 @@ impl Settings {
             InputMode::Controller => "controller",
         };
         let pct = |x: f32| (x * 100.0).round() as i32;
-        let ini = format!(
-            "; Screamer Rally settings. Edit while the game is not running.\n\
-             \n\
-             [game]\n\
-             ; your Screamer Rally: the CD image (.mds, .cue or .iso: with the CD music) or the folder of the\n\
-             ; DOS game installed without its CD (no music); asked for when missing. Its language is the game's\n\
-             path = {}\n\
+        format!(
+            "; RAC Rally Enhanced settings. Edit while the game is not running.\n\
              \n\
              [display]\n\
              ; windowed, borderless (fullscreen on the window's monitor, at its resolution) or exclusive\n\
@@ -308,98 +243,55 @@ impl Settings {
              ; stretching); 16:9, 21:9 (2.37:1), 32:9 or 4:3: the picture has that shape, the scene as wide\n\
              ; as it, with black bars where the window's shape differs\n\
              aspect = {}\n\
-             ; wide windows: the menus' 3D scenes fill the width too (2D pictures keep black sides)\n\
-             wide_menus = {}\n\
              \n\
              [graphics]\n\
              ; the 3D scene drawn at this percentage of the screen's resolution, 50 to 200 (100 = as is; below:\n\
              ; faster, softer; above: smoother edges). The HUD, the menus' pictures and text stay sharp\n\
              render_scale = {}\n\
-             ; texture filtering: nearest (sharp pixels, default), bilinear, game (what the game asks the 3dfx card for)\n\
+             ; texture filtering: nearest (sharp pixels) or bilinear (smooth, default)\n\
              filter = {filter}\n\
              vsync = {}\n\
-             ; races at more frames than the game's simulation steps: frames in between are drawn with\n\
-             ; the camera and cars interpolated (the game is shown one simulation step later)\n\
+             ; stages at more frames than the driving's 50 steps a second: frames in between are drawn with\n\
+             ; the camera and cars interpolated (shown one step later)\n\
              interpolate = {}\n\
              ; with vsync off: at most this many frames per second (0 = no limit)\n\
              fps_cap = {}\n\
-             ; Hi-Octane: how far the Modern Renderer draws the track and what is on it, and where its fog lies,\n\
-             ; in percent of the game's own distance: 100 (as in 1995) to 300 (default)\n\
-             view_distance = {}\n\
-             ; Hi-Octane, in a widescreen race: spread = the HUD's outer pieces at the sides of the view;\n\
-             ; centred = the whole HUD in the middle, as in 1995\n\
+             ; widescreen stages: spread = the instruments at the sides of the screen; centred = all in the\n\
+             ; middle, as in 1996\n\
              hud = {}\n\
-             ; RAC Rally, night stages and fog: smooth = the game's light in full colour; original = in its 17 steps\n\
+             ; night stages and fog: smooth = the game's light in full colour; modern = two real beams and red\n\
+             ; rear lights; original = in the game's 17 steps\n\
              lighting = {}\n\
-             ; on: overlapping surfaces are resolved per pixel (depth buffer); off: the game's own\n\
-             ; polygon sorting decides what is in front (as in 1997, with its occasional errors)\n\
-             depth_buffer = {}\n\
              ; frame rate counter in the bottom-left corner\n\
              show_fps = {}\n\
-             ; maximum: cars, track and scenery always at their highest detail level; original: the\n\
-             ; game lowers the detail with distance (its track sections show cracks where levels meet)\n\
-             detail = {}\n\
-             ; on: 3D vertices at their exact positions; off: rounded to the game's 640 x 400 grid as in\n\
-             ; 1997 (at high resolutions polygons then wobble and seams open between them)\n\
-             precise_geometry = {}\n\
-             ; what of the world is drawn: extended (everything the game shows from any part of the track\n\
-             ; in view; default) or original (the game's hand-made lists exactly, as in 1997: objects pop\n\
-             ; up where the lists end)\n\
-             visibility = {}\n\
-             ; modern: the Modern Renderer draws the world from the game's data (default); glide: the game\n\
-             ; draws it as in 1997. Applies from the next race\n\
+             ; modern: the Modern Renderer draws the stages from the game's data (default); original: the game\n\
+             ; draws them as in 1996. Applies from the next stage\n\
              renderer = {}\n\
-             ; Modern Renderer: the chase cameras stay in front of walls instead of cutting through them\n\
-             camera_collision = {}\n\
              \n\
              [audio]\n\
              ; percent, on top of the game's own volume settings\n\
              master_volume = {}\n\
              music_volume = {}\n\
              sfx_volume = {}\n\
-             ; sound effects: original (mixed at 11025 Hz like the 1997 sound driver) or full (44.1 kHz)\n\
+             ; sound effects: original (mixed at 22050 Hz like the game's sound driver) or full (44.1 kHz)\n\
              mixing = {}\n\
              \n\
              [controls]\n\
              ; auto: controller if one is connected at startup, otherwise keyboard; or keyboard / controller.\n\
              ; In controller mode the keyboard driving keys keep working too.\n\
              input = {input}\n\
-             ; D-pad = arrow keys, A = Enter, B / Start = Esc (menus and pause)\n\
-             menu_buttons = {}\n\
-             ; controller vibration in races (impacts, landings, the road surface): off, low, medium or high\n\
+             ; controller vibration while driving (the engine, crashes, landings, rough roads): off, low, medium or high\n\
              vibration = {}\n\
              \n\
              [gameplay]\n\
-             ; all tracks and cars selectable; your saved progress is not changed\n\
-             unlock_all = {}\n\
-             ; races at night or in fog: game (as the game chooses: some championship stages), day, night\n\
-             ; or fog on every race; no_fog keeps the original time of day and clears fog\n\
-             conditions = {}\n\
-             ; simulation steps per second: 33 (as 1997 hardware ran the game; default), 50 or 25. The car\n\
-             ; physics depends on it (at 50 cars slide more); the picture stays smooth at any rate\n\
-             simulation_rate = {}\n\
-             ; Hi-Octane: race steps per second, 15 to 30 (the game has no clock: it ran as fast as the PC\n\
-             ; allowed, so its speed is its frame rate; 22 = as it felt in 1995 (default), 30 = a fast PC)\n\
-             game_speed = {}\n\
-             ; RAC Rally: with automatic gears, the accelerator engages 1st from neutral (off: press gear up, as in 1996)\n\
+             ; the car changes gear by itself (off: you do). Applies from the next stage\n\
+             automatic_gears = {}\n\
+             ; with automatic gears, the accelerator engages 1st from neutral (off: press gear up, as in 1996)\n\
              auto_first_gear = {}\n\
-             ; RAC Rally: damaged headlights get dimmer but do not flicker (off: they flicker, as in 1996)\n\
+             ; damaged headlights get dimmer but do not flicker (off: they flicker, as in 1996)\n\
              steady_headlights = {}\n\
              \n\
              [controller]\n\
-             ; inputs: LX LY RX RY (stick axes), LX+ LX- LY+ ... (half axes), LT RT (triggers),\n\
-             ; A B X Y LB RB BACK START LS RS UP DOWN LEFT RIGHT (buttons); several separated by commas\n\
-             steer = {}\n\
-             accelerate = {}\n\
-             brake = {}\n\
-             gear_up = {}\n\
-             gear_down = {}\n\
-             ; next race camera (the game's own views F1-F4 in turn; on the keyboard: C)\n\
-             camera = {}\n\
-             ; rear-view mirror on / off (on the keyboard: M)\n\
-             mirror = {}\n\
-             ; the game's AI drives your car (on the keyboard: Tab)\n\
-             autopilot = {}\n\
              ; dead zones in percent of travel\n\
              steer_dead_zone = {}\n\
              trigger_dead_zone = {}\n\
@@ -407,11 +299,8 @@ impl Settings {
              steer_sensitivity = {}\n\
              steer_curve = {}\n\
              pedal_curve = {}\n\
-             ; the game ignores the first 10% of joystick travel; on = only the dead zones above apply\n\
-             compensate_game_dead_zone = {}\n\
              \n\
              {}",
-            path(&self.game),
             match self.window {
                 sr_render::window::WindowMode::Windowed => "windowed",
                 sr_render::window::WindowMode::Borderless => "borderless",
@@ -421,75 +310,29 @@ impl Settings {
             self.height,
             self.exclusive_resolution.map_or("desktop".to_string(), |(w, h, hz)| format!("{w}x{h}@{hz}")),
             self.aspect.key(),
-            on_off(self.wide_menus),
             self.render_scale,
             on_off(self.vsync),
             on_off(self.interpolate),
             self.fps_cap,
-            self.view_distance,
             if self.hud_spread { "spread" } else { "centred" },
             ["original", "smooth", "modern"][self.lighting.min(2) as usize],
-            on_off(self.depth_buffer),
             on_off(self.show_fps),
-            if self.max_detail { "maximum" } else { "original" },
-            on_off(self.precise_geometry),
-            ["original", "extended"][self.visibility.min(1) as usize],
-            if self.native_renderer { "modern" } else { "glide" },
-            on_off(self.camera_collision),
+            if self.native_renderer { "modern" } else { "original" },
             pct(self.master_volume),
             pct(self.music_volume),
             pct(self.sfx_volume),
             if self.original_mixing { "original" } else { "full" },
-            on_off(self.menu_buttons),
             p.vibration.key(),
-            on_off(self.unlock_all),
-            ["game", "day", "night", "fog", "no_fog"][self.conditions.min(sr_runtime::conditions::NO_FOG) as usize],
-            self.simulation_rate,
-            self.game_speed,
+            on_off(self.automatic_gears.unwrap_or(true)),
             on_off(self.auto_first_gear),
             on_off(self.steady_headlights),
-            sources(&p.steer),
-            sources(&p.accelerate),
-            sources(&p.brake),
-            sources(&p.gear_up),
-            sources(&p.gear_down),
-            sources(&p.camera),
-            sources(&p.mirror),
-            sources(&p.autopilot),
             pct(p.steer_dead_zone),
             pct(p.trigger_dead_zone),
             pct(p.steer_sensitivity),
             p.steer_curve,
             p.pedal_curve,
-            on_off(p.compensate_game_dead_zone),
             self.crt_ini(true),
-        );
-        if crate::HIOCTANE_BUILD {
-            hioctane_header(&ini)
-        } else if crate::RACRALLY_BUILD {
-            racrally_header(&ini)
-        } else if crate::SCREAMER2 {
-            screamer2_header(&ini)
-        } else {
-            ini
-        }
-    }
-
-    /// Settings written by the previous version with its default controller layout (Y / X
-    /// as second gear buttons, the camera only on the right stick click) get the current
-    /// defaults (Y camera, X mirror). Returns true when something changed.
-    pub fn migrate(&mut self) -> bool {
-        use sr_input::Source::Button;
-        let p = &mut self.pad;
-        if p.gear_up == [Button(0x0200), Button(0x8000)] && p.gear_down == [Button(0x0100), Button(0x4000)] && p.camera == [Button(0x0080)] {
-            let d = sr_input::PadSettings::default();
-            p.gear_up = d.gear_up;
-            p.gear_down = d.gear_down;
-            p.camera = d.camera;
-            p.mirror = d.mirror;
-            return true;
-        }
-        false
+        )
     }
 
     /// Parse a settings file; problems are returned as warnings, never fatal.
@@ -525,19 +368,6 @@ impl Settings {
             };
             let p = &mut s.pad;
             let ok = match key.as_str() {
-                "game.path" => {
-                    s.game = (!v.is_empty()).then(|| PathBuf::from(v));
-                    true
-                }
-                // earlier versions: their images, tried when no game is set; the language
-                // is the game's now
-                "game.disc" | "game.disc_italian" | "game.disc_english" => {
-                    if !v.is_empty() {
-                        s.earlier_games.push(PathBuf::from(v));
-                    }
-                    true
-                }
-                "game.language" => true,
                 "display.mode" => match v.to_ascii_lowercase().as_str() {
                     "windowed" | "window" => Some(sr_render::window::WindowMode::Windowed),
                     "borderless" | "fullscreen" => Some(sr_render::window::WindowMode::Borderless),
@@ -560,23 +390,16 @@ impl Settings {
                 "graphics.render_scale" => {
                     num(sr_render::display::RENDER_SCALE_MIN as f32, sr_render::display::RENDER_SCALE_MAX as f32).map(|x| s.render_scale = x.round() as u32).is_some()
                 }
-                "display.wide_menus" => flag().map(|b| s.wide_menus = b).is_some(),
                 "graphics.filter" => match v.to_ascii_lowercase().as_str() {
                     "nearest" => Some(sr_render::Filter::Nearest),
                     "bilinear" => Some(sr_render::Filter::Bilinear),
-                    "game" => Some(sr_render::Filter::Game),
                     _ => None,
                 }
                 .map(|f| s.filter = f)
                 .is_some(),
                 "graphics.vsync" => flag().map(|b| s.vsync = b).is_some(),
-                // earlier versions: the draw distance is always the longest now
-                "graphics.draw_distance" => true,
                 "graphics.interpolate" => flag().map(|b| s.interpolate = b).is_some(),
                 "graphics.fps_cap" => num(0.0, 1000.0).map(|x| s.fps_cap = x as u32).is_some(),
-                "graphics.depth_buffer" => flag().map(|b| s.depth_buffer = b).is_some(),
-                "gameplay.simulation_rate" => num(20.0, 60.0).map(|x| s.simulation_rate = x as u32).is_some(),
-                "graphics.view_distance" => num(100.0, 300.0).map(|x| s.view_distance = x as u32).is_some(),
                 "graphics.lighting" => match v.to_ascii_lowercase().as_str() {
                     "modern" => Some(2),
                     "smooth" => Some(1),
@@ -592,35 +415,18 @@ impl Settings {
                 }
                 .map(|b| s.hud_spread = b)
                 .is_some(),
-                "gameplay.game_speed" => num(15.0, 30.0).map(|x| s.game_speed = x as u32).is_some(),
+                "gameplay.automatic_gears" => flag().map(|b| s.automatic_gears = Some(b)).is_some(),
                 "gameplay.auto_first_gear" => flag().map(|b| s.auto_first_gear = b).is_some(),
                 "gameplay.steady_headlights" => flag().map(|b| s.steady_headlights = b).is_some(),
                 "graphics.show_fps" => flag().map(|b| s.show_fps = b).is_some(),
-                "graphics.detail" => match v.to_ascii_lowercase().as_str() {
-                    "maximum" | "max" | "high" => Some(true),
-                    "original" => Some(false),
-                    _ => None,
-                }
-                .map(|b| s.max_detail = b)
-                .is_some(),
-                "graphics.precise_geometry" => flag().map(|b| s.precise_geometry = b).is_some(),
-                "graphics.visibility" => match v.to_ascii_lowercase().as_str() {
-                    "original" => Some(0),
-                    "extended" => Some(1),
-                    // earlier versions' "everything in view": extended
-                    "everything" | "all" => Some(1),
-                    _ => None,
-                }
-                .map(|x| s.visibility = x)
-                .is_some(),
                 "graphics.renderer" => match v.to_ascii_lowercase().as_str() {
-                    "glide" | "original" => Some(false),
-                    "modern" | "claude" | "native" => Some(true),
+                    // (the words of v0.1.0 too)
+                    "original" | "glide" => Some(false),
+                    "modern" | "claude" => Some(true),
                     _ => None,
                 }
                 .map(|b| s.native_renderer = b)
                 .is_some(),
-                "graphics.camera_collision" => flag().map(|b| s.camera_collision = b).is_some(),
                 "audio.master_volume" => num(0.0, 100.0).map(|x| s.master_volume = x / 100.0).is_some(),
                 "audio.music_volume" => num(0.0, 100.0).map(|x| s.music_volume = x / 100.0).is_some(),
                 "audio.sfx_volume" => num(0.0, 100.0).map(|x| s.sfx_volume = x / 100.0).is_some(),
@@ -639,47 +445,12 @@ impl Settings {
                 }
                 .map(|m| s.input = m)
                 .is_some(),
-                "controls.menu_buttons" => flag().map(|b| s.menu_buttons = b).is_some(),
                 "controls.vibration" => sr_input::rumble::Level::parse(v).map(|l| p.vibration = l).is_some(),
-                "gameplay.unlock_all" => flag().map(|b| s.unlock_all = b).is_some(),
-                "gameplay.conditions" => match v.to_ascii_lowercase().as_str() {
-                    "game" | "auto" => Some(0),
-                    "day" => Some(1),
-                    "night" => Some(2),
-                    "fog" => Some(3),
-                    "no_fog" => Some(sr_runtime::conditions::NO_FOG),
-                    _ => None,
-                }
-                .map(|x| s.conditions = x)
-                .is_some(),
-                "controller.steer" | "controller.accelerate" | "controller.brake" | "controller.gear_up" | "controller.gear_down" | "controller.camera" | "controller.mirror" | "controller.autopilot" => {
-                    match parse_sources(v) {
-                        Ok(list) => {
-                            let slot = match key.as_str() {
-                                "controller.steer" => &mut p.steer,
-                                "controller.accelerate" => &mut p.accelerate,
-                                "controller.brake" => &mut p.brake,
-                                "controller.gear_up" => &mut p.gear_up,
-                                "controller.camera" => &mut p.camera,
-                                "controller.mirror" => &mut p.mirror,
-                                "controller.autopilot" => &mut p.autopilot,
-                                _ => &mut p.gear_down,
-                            };
-                            *slot = list;
-                            true
-                        }
-                        Err(e) => {
-                            warn.push(format!("{key}: {e}"));
-                            continue;
-                        }
-                    }
-                }
                 "controller.steer_dead_zone" => num(0.0, 90.0).map(|x| p.steer_dead_zone = x / 100.0).is_some(),
                 "controller.trigger_dead_zone" => num(0.0, 90.0).map(|x| p.trigger_dead_zone = x / 100.0).is_some(),
                 "controller.steer_sensitivity" => num(10.0, 400.0).map(|x| p.steer_sensitivity = x / 100.0).is_some(),
                 "controller.steer_curve" => num(0.2, 5.0).map(|x| p.steer_curve = x).is_some(),
                 "controller.pedal_curve" => num(0.2, 5.0).map(|x| p.pedal_curve = x).is_some(),
-                "controller.compensate_game_dead_zone" => flag().map(|b| p.compensate_game_dead_zone = b).is_some(),
                 "crt.active" => flag().map(|b| s.crt.active = b).is_some(),
                 "crt.shader" => {
                     s.crt.preset = v.clone();
@@ -776,35 +547,6 @@ impl Settings {
     }
 }
 
-/// The settings file's opening lines for the Screamer 2 build: its name, and the game's place
-/// (`S2\\` and `disc\\` beside the program; `path` is not used).
-fn hioctane_header(ini: &str) -> String {
-    let Some(at) = ini.find("path = ") else { return ini.to_string() };
-    let head = "; Hi-Octane settings. Edit while the game is not running.\n\
-                \n\
-                [game]\n\
-                ; not used: the game is HIOCTANE\\ beside the program (the CD's files and Bullfrog's revision)\n";
-    format!("{head}{}", &ini[at..])
-}
-
-fn racrally_header(ini: &str) -> String {
-    let Some(at) = ini.find("path = ") else { return ini.to_string() };
-    let head = "; RAC Rally settings. Edit while the game is not running.\n\
-                \n\
-                [game]\n\
-                ; not used: the game is installed from your CD image beside the program, into RALLYC\\\n";
-    format!("{head}{}", &ini[at..])
-}
-
-fn screamer2_header(ini: &str) -> String {
-    let Some(at) = ini.find("path = ") else { return ini.to_string() };
-    let head = "; Screamer 2 settings. Edit while the game is not running.\n\
-                \n\
-                [game]\n\
-                ; not used: the game is S2\\ (the installed game, with S2_3DFX.EXE) and disc\\ (its CD image) beside the program\n";
-    format!("{head}{}", &ini[at..])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -818,28 +560,10 @@ mod tests {
     }
 
     #[test]
-    fn the_game_and_earlier_keys() {
-        let (s, warn) = Settings::parse("[game]\npath = C:\\games\\sr\n");
-        assert!(warn.is_empty(), "{warn:?}");
-        assert_eq!(s.game.as_deref(), Some(Path::new("C:\\games\\sr")));
-        let (back, _) = Settings::parse(&s.to_ini());
-        assert_eq!(back.to_ini(), s.to_ini());
-        assert!(Settings::default().to_ini().contains("\npath = \n"));
-        // earlier versions' keys: read (by key name), never written back, no warnings
-        let (s, warn) = Settings::parse("[game]\nlanguage = English\ndisc_italian = C:\\cd\\Screamer Rally.mds\ndisc_english = D:\\en\\srally.cue\n");
-        assert!(warn.is_empty(), "{warn:?}");
-        assert_eq!(s.game, None);
-        assert_eq!(s.earlier_games, [Path::new("D:\\en\\srally.cue"), Path::new("C:\\cd\\Screamer Rally.mds")]);
-        assert!(!s.to_ini().lines().any(|l| l.starts_with("disc") || l.starts_with("language")));
-    }
-
-    #[test]
     fn values_and_warnings() {
-        let (s, warn) = Settings::parse("[controls]\ninput = controller\n[controller]\nsteer = RX\nsteer_dead_zone = 15\nbrake = LT,B\nfoo = 1\n[audio]\nmusic_volume = 250\n");
+        let (s, warn) = Settings::parse("[controls]\ninput = controller\n[controller]\nsteer_dead_zone = 15\nfoo = 1\n[audio]\nmusic_volume = 250\n");
         assert_eq!(s.input, InputMode::Controller);
-        assert_eq!(s.pad.steer, vec![Source::Axis(sr_input::Stick::RX)]);
         assert!((s.pad.steer_dead_zone - 0.15).abs() < 1e-6);
-        assert_eq!(s.pad.brake.len(), 2);
         assert_eq!(s.music_volume, 1.0);
         assert_eq!(warn.len(), 2, "{warn:?}");
     }
@@ -896,33 +620,41 @@ mod tests {
         assert!(Settings::default().native_renderer, "the Modern Renderer is the default");
         assert!(Settings::default().to_ini().contains("renderer = modern"));
         assert!(Settings::parse("[graphics]\nrenderer = claude\n").0.native_renderer, "the name of earlier versions");
-        let (s, warn) = Settings::parse("[graphics]\nrenderer = glide\n");
-        assert!(!s.native_renderer && warn.is_empty());
-        assert!(s.to_ini().contains("renderer = glide"));
-        // earlier versions' name
-        let (s, warn) = Settings::parse("[graphics]\nrenderer = native\n");
-        assert!(s.native_renderer && warn.is_empty());
+        // the original picture, and v0.1.0's word for it
+        for word in ["original", "glide"] {
+            let (s, warn) = Settings::parse(&format!("[graphics]\nrenderer = {word}\n"));
+            assert!(!s.native_renderer && warn.is_empty() && s.to_ini().contains("\nrenderer = original\n"));
+        }
         let (s, warn) = Settings::parse("[graphics]\nrenderer = vulkan\n");
         assert!(s.native_renderer && warn.len() == 1);
-        // earlier versions' keys and values: no warnings
-        let (s, warn) = Settings::parse("[graphics]\ndraw_distance = 150\nvisibility = everything\n");
-        assert!(s.visibility == 1 && warn.is_empty(), "{warn:?}");
-        // Hi-Octane's view distance: the longest by default
-        assert_eq!(Settings::default().view_distance, 300);
-        let (s, warn) = Settings::parse("[graphics]\nview_distance = 250\n");
-        assert!(s.view_distance == 250 && warn.is_empty() && s.to_ini().contains("\nview_distance = 250\n"));
-        // Hi-Octane's HUD: spread out by default
+        // the instruments: spread out by default
         assert!(Settings::default().hud_spread && Settings::default().to_ini().contains("\nhud = spread\n"));
         let (s, warn) = Settings::parse("[graphics]\nhud = centred\n");
         assert!(!s.hud_spread && warn.is_empty() && s.to_ini().contains("\nhud = centred\n"));
-        // RAC Rally's night: in full colour by default
+        // the night: in full colour by default
         assert!(Settings::default().lighting == 1 && Settings::default().to_ini().contains("\nlighting = smooth\n"));
         let (s, warn) = Settings::parse("[graphics]\nlighting = original\n");
         assert!(s.lighting == 0 && warn.is_empty() && s.to_ini().contains("\nlighting = original\n"));
-        // camera collision: on by default, a plain on / off
-        assert!(Settings::default().camera_collision && Settings::default().to_ini().contains("camera_collision = on"));
-        let (s, warn) = Settings::parse("[graphics]\ncamera_collision = off\n");
-        assert!(!s.camera_collision && warn.is_empty() && s.to_ini().contains("camera_collision = off"));
+    }
+
+    #[test]
+    fn automatic_gears_setting() {
+        // not in an earlier version's file: to be taken from the game's own
+        assert_eq!(Settings::parse("[gameplay]\nauto_first_gear = on\n").0.automatic_gears, None);
+        let (s, warn) = Settings::parse("[gameplay]\nautomatic_gears = off\n");
+        assert!(s.automatic_gears == Some(false) && warn.is_empty() && s.to_ini().contains("\nautomatic_gears = off\n"));
+    }
+
+    /// What v0.1.0 wrote for a player: what this version still has is kept.
+    #[test]
+    fn settings_of_the_first_release() {
+        let old = "[game]\npath = \n[display]\nmode = exclusive\naspect = 21:9\nwide_menus = on\n[graphics]\nfilter = nearest\nvsync = off\nfps_cap = 120\nview_distance = 300\nhud = centred\nlighting = modern\ndepth_buffer = off\nshow_fps = on\nrenderer = glide\n\
+                   [audio]\nmusic_volume = 40\nmixing = full\n[controls]\ninput = controller\nmenu_buttons = on\n[gameplay]\nauto_first_gear = off\nsteady_headlights = off\n[controller]\nsteer = LX\nsteer_dead_zone = 12\nsteer_curve = 1.5\n";
+        let s = Settings::parse(old).0;
+        assert_eq!((s.window, s.aspect, s.filter), (sr_render::window::WindowMode::Exclusive, sr_render::Aspect::Wide21x9, sr_render::Filter::Nearest));
+        assert_eq!((s.vsync, s.fps_cap, s.hud_spread, s.lighting, s.show_fps, s.native_renderer), (false, 120, false, 2, true, false));
+        assert_eq!((s.music_volume, s.original_mixing, s.input), (0.4, false, InputMode::Controller));
+        assert_eq!((s.auto_first_gear, s.steady_headlights, s.pad.steer_dead_zone, s.pad.steer_curve), (false, false, 0.12, 1.5));
     }
 
     #[test]

@@ -121,7 +121,7 @@ look stays the 1997 one: the same models, textures, colours and cameras.
 
 The game plays in the language of your copy (Italian or English). Your game files are only
 read, never changed; settings, saves and replays are kept in the `data` folder next to the
-program. The player guide (`README.md` in the package, [docs/USER_GUIDE.md](USER_GUIDE.md)
+program. The player guide (`README.md` in the package, [docs/USER_GUIDE.md](https://github.com/Rick-Barber/ScreamerRally-Recomp/blob/main/docs/USER_GUIDE.md)
 here) describes every option.
 
 **Requirements:** Windows 10 or 11 (64-bit) and a Direct3D 11 graphics card.

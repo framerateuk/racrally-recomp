@@ -347,8 +347,9 @@ impl KeyboardState {
 pub struct InputConfig {
     /// Controller mapping and tuning; may be changed while running (settings overlay).
     pub pad: Arc<Mutex<PadSettings>>,
-    /// Merge these keyboard keys into the joystick (controller mode).
-    pub keyboard: Option<KeyboardKeys>,
+    /// Merge these keyboard keys into the joystick (controller mode); may be changed while running (the player
+    /// chooses others in the game).
+    pub keyboard: Option<Arc<Mutex<KeyboardKeys>>>,
     /// When they are merged (None: always). RAC Rally's menus listen to both the arrow keys and the joystick: merged
     /// there, one press of the D-pad moved several options.
     pub keyboard_when: Option<fn() -> bool>,
@@ -420,11 +421,11 @@ fn run(cfg: InputConfig, kb: Arc<KeyboardState>, joy: JoystickSink, keys: KeySin
         let p = state.unwrap_or_default();
         let kbs = kb.snapshot();
         let pad = cfg.pad.lock().unwrap().clone();
-        let merged = cfg.keyboard.as_ref().filter(|_| cfg.keyboard_when.is_none_or(|when| when()));
-        let mut j = map(&p, &pad, merged.map(|k| (k, &kbs)));
+        let merged = cfg.keyboard.as_ref().filter(|_| cfg.keyboard_when.is_none_or(|when| when())).map(|k| *k.lock().unwrap());
+        let mut j = map(&p, &pad, merged.as_ref().map(|k| (k, &kbs)));
         if !connected && cfg.keyboard.is_some() {
             // keyboard-only driving through the joystick still works without a controller
-            j = map(&PadState::default(), &pad, merged.map(|k| (k, &kbs)));
+            j = map(&PadState::default(), &pad, merged.as_ref().map(|k| (k, &kbs)));
         }
         // the motors (the scripted controller has none: only logged)
         rumble.update(now, if cfg.script.is_some() { None } else { slot }, pad.vibration);

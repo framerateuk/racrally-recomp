@@ -150,7 +150,7 @@ pub struct Menu {
     pub status: String,
     /// Hint shown for a few seconds after start ("F12: settings").
     pub toast_until: Option<std::time::Instant>,
-    /// The panel's title (empty: "SCREAMER RALLY SETTINGS").
+    /// The panel's title (empty: "SETTINGS").
     pub heading: String,
     ext: bool,
     /// Rows of a paged list that fit the panel, as last painted (`Row::Pager`).
@@ -392,6 +392,20 @@ impl Menu {
                 self.open = false;
             }
         }
+    }
+
+    /// Open the settings at the tab `title`, its first option selected (nothing if the overlay is open).
+    pub fn open_tab(&mut self, title: &str) {
+        if let Some(tab) = self.tabs.iter().position(|t| t.title == title).filter(|_| !self.open) {
+            (self.open, self.ext, self.tab) = (true, false, tab);
+            self.row = self.first_row();
+            self.open_settings();
+        }
+    }
+
+    /// Close the overlay, and the pause menu under it.
+    pub fn dismiss(&mut self) {
+        (self.open, self.pause) = (false, None);
     }
 
     fn open_settings(&mut self) {
@@ -871,7 +885,7 @@ fn paint_menu(menu: &Menu, lay: &Layout) -> Canvas {
     c.fill(w - 1, 1, 1, h - 2, BORDER);
     let right = PAD + CONTENT_W;
     // title, and the key that opens the menu (or what was saved)
-    c.text(PAD, TITLE_Y, if menu.heading.is_empty() { "SCREAMER RALLY SETTINGS" } else { &menu.heading }, WHITE);
+    c.text(PAD, TITLE_Y, if menu.heading.is_empty() { "SETTINGS" } else { &menu.heading }, WHITE);
     if menu.status.is_empty() {
         c.text_right(right, TITLE_Y, "F12 / BACK", MUTED);
     } else {

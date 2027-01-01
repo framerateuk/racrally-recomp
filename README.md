@@ -1,17 +1,17 @@
-# Network Q RAC Rally Championship
+# RAC Rally Enhanced
 
 **The 3D accelerated version we didn't get in 1996.**
 
-The original PC game, with GPU rendering, high resolution, widescreen, 60 frames a second and new night
-lighting. No DOSBox, no emulator.
+Network Q RAC Rally Championship, the original PC game, with GPU rendering, widescreen, 60 frames a second, new night
+lighting and a controller that rumbles. No DOSBox, no emulator.
 
 <p align="center">
-  <img src="assets/racrally/windows-ultrawide.jpg" width="100%" alt="RAC Rally Recomp on Windows at 3840 x 1600: six rivals on a lakeside road under the hills, the instruments spread out to the sides">
+  <img src="assets/racrally/windows-ultrawide.jpg" width="100%" alt="RAC Rally Enhanced on Windows at 3840 x 1600: six rivals on a lakeside road under the hills, the instruments spread out to the sides">
 </p>
 <p align="center"><em>On Windows at 3840 x 1600 (21:9 ultrawide).</em></p>
 
 <p align="center">
-  <img src="assets/racrally/deck-snow-night.jpg" width="100%" alt="RAC Rally Recomp on the Steam Deck: a snowy night stage between tall trees, headlights on the road ahead, red light from the cars' rear lamps on the snow">
+  <img src="assets/racrally/deck-snow-night.jpg" width="100%" alt="RAC Rally Enhanced on the Steam Deck: a snowy night stage between tall trees, headlights on the road ahead, red light from the cars' rear lamps on the snow">
 </p>
 <p align="center"><em>A snow stage at night on the Steam Deck (1280 x 800), with the modern headlights.</em></p>
 
@@ -21,6 +21,20 @@ rates and controller support around it.
 
 > [!IMPORTANT]
 > No game files are included. You need your own Network Q RAC Rally Championship CD.
+
+This project was called *RAC Rally Recomp* until version 0.1.0, and the repository keeps that name.
+
+## What this project is (and what it isn't)
+
+This project is about keeping an old game going: getting it to work on modern systems, in a way that suits modern screens and modern
+controllers and does what players expect today, so that people can keep playing the games they own.
+
+It **isn't** a remaster. There are no new car models, no hi-res textures and no attempt to make everything HD or 4K. The cars, the
+stages and the music are the ones from the 1996 CD. They are drawn sharply, smoothly and at the shape of your screen, and the game
+underneath is still the original.
+
+There is no official remake or remaster of this game that I know of. If one ever comes, please buy it, and support the people keeping
+these games alive.
 
 ## What's new
 
@@ -39,7 +53,8 @@ rates and controller support around it.
 
 The night stages were dark, with the headlights' glow falling off in visible bands. In the settings, *Night lighting*:
 
-- **Smooth** (the default): the game's own light in full colour, without the bands. Fog gets the same.
+- **Smooth** (the default): the game's own light in full colour, without the bands. Fog gets the same, and
+  thickens gradually instead of standing in front of you like a wall.
 - **Modern headlights**: two real beams, brighter in the middle with soft edges, and a red glow from the rear lights that
   gets stronger when you brake.
 - **Original**: the 17 steps of 1996.
@@ -65,7 +80,11 @@ glass and all:
   had keys for this, and "Retire (y/n)" could not be answered from a controller.
 - **Controllers as they should be**: analogue steering and pedals, gears on the bumpers, camera on Y, and the menus on the
   D-pad, one option at a time. Already calibrated and set up from the first start.
+- **Vibration**: the engine's note as a light buzz that follows the revs, crashes by how hard you hit, landings after a jump, and
+  the road under the wheels: nothing on tarmac, more on the rough. Off, low, medium or high.
 - **A settings menu** in the game (F12, or View), which stops the stage while it is open.
+- **One place for the controls**: *Control Options* in the game opens that menu. The original page had a switch that turned the
+  controller off and others that mixed up its pedals and buttons.
 
 ### The rest
 
@@ -77,10 +96,10 @@ glass and all:
 
 1. Make a new folder and unzip this program into it.
 2. Put your CD in the same folder, as a CD image (`.cue` and `.bin`).
-3. Run `RACRallyRecomp.exe`.
+3. Run `RACRallyEnhanced.exe`.
 
 ```
-RACRallyRecomp.exe
+RACRallyEnhanced.exe
 Rally.cue
 Rally.bin
 ```
@@ -93,10 +112,13 @@ is interrupted, just run it again.
 If you have the game installed already, put its `RALLYC` folder beside the program instead, with the CD image: the
 settings and records in it are taken over.
 
+To update, put the new `RACRallyEnhanced.exe` in place of the old one (up to version 0.1.0 it was called `RACRallyRecomp.exe`: delete
+that, and point your Steam shortcut at the new name). Your settings and records stay.
+
 ### Steam Deck
 
 1. Set up the folder as above, anywhere on the Deck.
-2. In Desktop Mode, open Steam: *Games > Add a Non-Steam Game to My Library*, browse to `RACRallyRecomp.exe` and add it.
+2. In Desktop Mode, open Steam: *Games > Add a Non-Steam Game to My Library*, browse to `RACRallyEnhanced.exe` and add it.
 3. In the shortcut's *Properties*:
    - *Compatibility*: force **Proton 11**.
    - *Launch options*: `PROTON_USE_WOW64=1 %command%`
@@ -138,7 +160,12 @@ They are kept in `data\settings.ini` beside the program. If the game does not st
 - **Night lighting** (Graphics): *Smooth* by default, the game's own light without its bands. *Modern headlights*: two
   beams and red rear lights. *Original (17 steps)*: as in 1996.
 - **Instruments** (Graphics): spread out on a wide screen by default. *Original (centred)* keeps them in the middle.
+- **Automatic gears** (Gameplay): on by default, and used from the next stage. This was *Automatic Gears* on the game's own
+  Control Options page.
 - **Automatic 1st gear** (Gameplay): on by default.
+- **Redefine keyboard** (Controls): the game's own page for choosing its keys. It opens from the main menu and from Game
+  Options, not while driving.
+- **Vibration** (Controls): *Medium* by default. There is none while you play with the keyboard.
 - **Steady headlights** (Gameplay): on by default. Damaged headlights get dimmer, but do not flicker as in the original.
 
 ## Known limits
@@ -146,6 +173,32 @@ They are kept in `data\settings.ini` beside the program. If the game does not st
 - The menus and films are the game's own pictures, 640 x 480 or less: black bars at the sides on a wide screen.
 - In the car, the dashboard is a 4:3 picture and stays in the middle, with the world beside it.
 - The instruments and the mirror move at the game's 50 steps a second.
+
+If something looks wrong, see [Issues and Pull Requests](#issues-and-pull-requests).
+
+## Issues and Pull Requests
+
+**Found a bug? Please report it.** Real problems get looked at, and a good report is what gets them fixed. I need to be able to make it
+happen here, so please include:
+
+- what you did, step by step, from starting the game to the moment it went wrong,
+- what happened, and what you expected instead,
+- where in the game it was (which stage and where on it, which view, day or night, which weather), and whether it happens every time,
+- your version of RACRallyEnhanced, your system (Windows version or Steam Deck, graphics card, screen resolution) and your controller,
+- screenshots or a short video, if it is something you can see,
+- the file `logs\runtime.log` from straight after it happened.
+
+It also helps to know whether the original picture (Graphics, Renderer: *Original (software)*) has the same problem.
+
+**Issues made without effort will just be closed.** "It doesn't work" on its own gives me nothing to go on.
+
+**Issues are for bugs, not for feature requests** outside the scope of the original game or the spirit of this enhancement (see
+[What this project is](#what-this-project-is-and-what-it-isnt)). Requests for things like new models, new content or new game modes will be closed.
+
+**Want to do something new? Send a pull request**, and I can have a look. Fixes for real bugs are very welcome that way too. Please say
+what it changes and how you tested it, and don't include any game files.
+
+And feel free to fork: the code is GPL v3, so you can take it in your own direction.
 
 ## How it works
 
@@ -161,7 +214,8 @@ The main parts for RAC Rally:
   image.
 - **The Modern Renderer for RAC Rally** (`racrally_scene.rs`, `racrally_hud.rs`): the stage, cars, weather and lights read
   from the game's memory and drawn on the GPU.
-- **The install done for the player** (`apps/screamer/src/rac_install.rs`).
+- **Its vibration** (`racrally_rumble.rs`): the engine, crashes, landings and road read from the player's car at every step.
+- **The install done for the player** (`apps/racrally/src/rac_install.rs`).
 
 ## Building from source
 
@@ -170,11 +224,12 @@ Windows):
 
 ```
 rustup target add i686-pc-windows-msvc
-SR_GAME=racrally SR_ICON=racrally.ico cargo xwin build --release --target i686-pc-windows-msvc -p screamer --no-default-features
+cargo build --release          # on Windows
+cargo xwin build --release     # on Linux or a Mac
 ```
 
-The program is `target/i686-pc-windows-msvc/release/ScreamerRally.exe`: rename it `RACRallyRecomp.exe`. The CRT shader
-library (`crt-shaders.pak`) is in the release zip.
+The program is `target/i686-pc-windows-msvc/release/RACRallyEnhanced.exe`. The CRT shader library (`crt-shaders.pak`) is
+in the release zip: put it next to the program for the CRT tab.
 
 ## Legal
 

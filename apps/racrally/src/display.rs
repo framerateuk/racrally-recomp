@@ -263,7 +263,7 @@ mod tests {
 
     #[test]
     fn window_sizes_fit_and_include_the_current_one() {
-        // (the Hi-Octane and Screamer 2 builds start borderless)
+        // (the default is borderless)
         let s = Settings { window: WindowMode::Windowed, ..Settings::default() };
         let (labels, res, index, _) = resolution_item(&s, &monitor(), (1280, 960));
         assert_eq!(res[index], Res::Window(1280, 960));

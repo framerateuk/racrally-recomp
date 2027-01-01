@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/*"]
+# `cargo build` makes the game's program (RACRallyEnhanced.exe)
+default-members = ["apps/racrally"]
 
 [workspace.package]
 version = "0.1.1"

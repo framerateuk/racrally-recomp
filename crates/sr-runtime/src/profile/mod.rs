@@ -11,6 +11,7 @@ pub mod hioctane_scene;
 mod hioctane_sprites;
 mod hioctane_survey;
 pub mod racrally;
+mod racrally_rumble;
 pub mod racrally_hud;
 pub mod racrally_scene;
 mod racrally_sound;

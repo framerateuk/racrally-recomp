@@ -110,6 +110,11 @@ const SCALE: f64 = 64.0;
 const NEAR: f64 = 1.0 / 16.0;
 /// Sprites stand this much nearer than their foot (units): the game draws them after their section's quads.
 const SPRITE_PULL: f64 = 3.0;
+/// Quads no farther apart than this (units) are in one plane (`coincide`); the later one is drawn this much nearer, at
+/// most this part of its distance.
+const SAME_PLANE: f64 = 0.3;
+const OVER_PULL: f64 = 1.0;
+const OVER_PART: f64 = 0.01;
 /// The backdrop's depth (units), behind everything.
 const FAR: f64 = 60_000.0;
 /// How much nearer than the ground a car and its shadow are drawn, and a wheel's face than the body.
@@ -238,6 +243,8 @@ struct Quad {
     normals: [[f64; 3]; 2],
     texture: u8,
     turn: u8,
+    /// How many quads of its section it lies on (`lying`).
+    over: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -282,6 +289,7 @@ fn parse_block(d: &[u8], block: u32) -> Option<Vec<Section>> {
             normals: [first, if one_plane { first } else { n(o + 12)? }],
             texture: tex as u8,
             turn: (tex >> 12) as u8 & 7,
+            over: 0,
         })
     };
     let mut out = Vec::with_capacity(sections);
@@ -302,9 +310,59 @@ fn parse_block(d: &[u8], block: u32) -> Option<Vec<Section>> {
                 }
             }
         }
+        lying(&mut s.quads);
         out.push(s);
     }
     Some(out)
+}
+
+/// A wall or fence along a wood stands in the wood's own plane, on the same corners: the game draws it later, so it is
+/// seen; by depth alone the two flicker. Counts for each quad the earlier ones it lies on (`Quad::over`).
+fn lying(quads: &mut [Quad]) {
+    for i in 1..quads.len() {
+        let (before, rest) = quads.split_at_mut(i);
+        let q = &mut rest[0];
+        q.over = before.iter().filter(|p| coincide(p, q)).map(|p| p.over + 1).max().unwrap_or(0);
+    }
+}
+
+/// Two quads facing the same way, in one plane (within `SAME_PLANE`) and over each other.
+fn coincide(p: &Quad, q: &Quad) -> bool {
+    let apart = |k: usize| {
+        let ends = |q: &Quad| q.corners.iter().fold((f64::MAX, f64::MIN), |(a, b), c| (a.min(c[k]), b.max(c[k])));
+        let (a, b) = (ends(p), ends(q));
+        a.0 > b.1 + SAME_PLANE || b.0 > a.1 + SAME_PLANE
+    };
+    if (0..3).any(apart) {
+        return false;
+    }
+    let sub = |a: &[f64; 3], b: &[f64; 3]| -> [f64; 3] { std::array::from_fn(|k| a[k] - b[k]) };
+    let cross = |a: &[f64; 3], b: &[f64; 3]| -> [f64; 3] { std::array::from_fn(|k| a[(k + 1) % 3] * b[(k + 2) % 3] - a[(k + 2) % 3] * b[(k + 1) % 3]) };
+    // (by the diagonals: a quad may have two corners in one place)
+    let normal = |q: &Quad| {
+        let n = cross(&sub(&q.corners[2], &q.corners[0]), &sub(&q.corners[3], &q.corners[1]));
+        let l = dot(&n, &n).sqrt();
+        (l > 1e-6).then(|| n.map(|v| v / l))
+    };
+    let (Some(np), Some(nq)) = (normal(p), normal(q)) else { return false };
+    if dot(&np, &nq) <= 0.0 {
+        return false;
+    }
+    // places spread over b that are within a
+    let on = |a: &Quad, n: &[f64; 3], b: &Quad| {
+        if b.corners.iter().any(|c| dot(n, &sub(c, &a.corners[0])).abs() > SAME_PLANE) {
+            return false;
+        }
+        let steps = [0.1, 0.3, 0.5, 0.7, 0.9];
+        steps.iter().flat_map(|u| steps.iter().map(move |v| (u, v))).any(|(u, v)| {
+            let at: [f64; 3] = std::array::from_fn(|k| {
+                let c = |i: usize| b.corners[i][k];
+                (1.0 - v) * ((1.0 - u) * c(0) + u * c(1)) + v * ((1.0 - u) * c(3) + u * c(2))
+            });
+            (0..4).all(|i| dot(n, &cross(&sub(&a.corners[(i + 1) % 4], &a.corners[i]), &sub(&at, &a.corners[i]))) > -1e-9)
+        })
+    };
+    on(p, &np, q) || on(q, &nq, p)
 }
 
 fn read_stage(m: &Machine) -> Result<Vec<Section>, String> {
@@ -940,22 +998,33 @@ fn thick_fog(thinnest: &[u8], density: u32) -> Vec<u8> {
     std::iter::repeat_n(0, 256).chain((0..768).map(|i| thinnest.get(i * step >> 8).copied().unwrap_or(16).min(16))).collect()
 }
 
+/// Where the fog in full colour is complete, in reaches of the game's fog (`fog_reach`).
+const FOG_END: f32 = 3.5;
+
+/// How far the game's fog reaches (units): the first place of `SHADE_OF` that is all fog. None: there is none. (The table
+/// is filled past `SHADE_LIMIT`, which is 4 units short of that place.)
+fn fog_reach(levels: &[u8]) -> Option<f32> {
+    levels.iter().skip(256).position(|&l| l >= 16).filter(|&r| r > 0).map(|r| r as f32)
+}
+
 /// The fog in full colour, and its limit (as `Shade::limit`). The game's (`370ec`) is slow at first and has the last third
-/// of its levels in the last fifth of its reach: a wall. This one is a straight line from the eye through the game's own
-/// half fogged place (as thick on the whole), its last quarter easing out beyond the game's reach.
-/// None: the game's levels never get to the full fog.
-fn fog_curve(levels: &[u8]) -> Option<(f32, Vec<f32>)> {
-    const EASE: f32 = 12.0;
-    let reach = levels.iter().skip(256).position(|&l| l >= 16).filter(|&r| r > 0)? as f32;
-    // (half fogged: level 48 / 7 (`full_shade`), 0.59 of the reach in the game's table)
-    let slope = 48.0 / 7.0 / (0.59 * reach);
-    let end = (EASE + 2.0 * (16.0 - EASE)) / slope;
-    let limit = 256.0 + end;
-    let level = |d: f32| {
-        let l = d.max(0.0) * slope;
-        if l <= EASE { l } else { 16.0 - (16.0 - EASE) * (1.0 - (l - EASE) / (2.0 * (16.0 - EASE))).max(0.0).powi(2) }
-    };
-    Some((limit, (0..512).map(|k| level(k as f32 / 511.0 * limit - 256.0)).collect()))
+/// of its levels in the last fifth of its reach: a wall. This one is as real fog: every unit of the way takes the same
+/// part of what is left to be seen. Half fogged where the game's is (as thick on the whole), and complete, without an
+/// edge, at `FOG_END`.
+fn fog_curve(reach: f32) -> (f32, Vec<f32>) {
+    // (half fogged: level 48 / 7 (`full_shade`), at 0.59 of the reach in the game's table: what makes it so with FOG_END)
+    const THICK: f32 = 0.894;
+    let limit = 256.0 + FOG_END * reach;
+    let rest = (-THICK * FOG_END).exp();
+    let level = |d: f32| 16.0 * (1.0 - ((-THICK * d.max(0.0) / reach).exp() - rest) / (1.0 - rest));
+    (limit, (0..512).map(|k| level(k as f32 / 511.0 * limit - 256.0).clamp(0.0, 16.0)).collect())
+}
+
+/// Sections to draw each way in that fog: as far as it lets see (the game's 40 end before it does where it is thin: hills
+/// would come up out of nothing).
+fn fog_range(reach: f32) -> i32 {
+    const SECTION: f32 = 16.0;
+    ((FOG_END * reach / SECTION).ceil() as i32).min(120)
 }
 
 /// The frame's shading in full colour. The game mixes its tables' colours so (`422b6`, `4272d`), then takes the nearest
@@ -1199,11 +1268,17 @@ fn frame_state(m: &Machine, pal: &[[u8; 3]; 256]) -> FrameState {
     };
     let (section, range) = (g(SECTION_AT) as i32, range(g(RANGE) as i32));
     let shade = Shade::read(m);
-    let curve = shade.map(|s| {
-        let levels = unsafe { mem::slice(m.img.link(SHADE_OF), (s.limit as u32).clamp(1, 1023) + 1) };
-        let thick = fog_density().filter(|_| weather == 6).map(|t| thick_fog(unsafe { mem::slice(m.img.link(FOG_LEVELS), 1024) }, t));
-        std::sync::Arc::new(Some(thick.as_deref().unwrap_or(levels)).filter(|_| weather == 6).and_then(fog_curve).unwrap_or_else(|| (s.limit as f32, curve(levels))))
+    let reach = shade.filter(|_| weather == 6).and_then(|_| match fog_density() {
+        Some(t) => fog_reach(&thick_fog(unsafe { mem::slice(m.img.link(FOG_LEVELS), 1024) }, t)),
+        None => fog_reach(unsafe { mem::slice(m.img.link(SHADE_OF), 1024) }),
     });
+    let curve = shade.map(|s| {
+        std::sync::Arc::new(match reach {
+            Some(r) => fog_curve(r),
+            None => (s.limit as f32, curve(unsafe { mem::slice(m.img.link(SHADE_OF), (s.limit as u32).clamp(1, 1023) + 1) })),
+        })
+    });
+    let full = LIGHTING.load(std::sync::atomic::Ordering::Relaxed) > 0;
     FrameState {
         kind: g(CAMERA_KIND),
         pos: [0, 4, 8].map(|k| fx(g(VIEW_POS + k))),
@@ -1212,7 +1287,7 @@ fn frame_state(m: &Machine, pal: &[[u8; 3]; 256]) -> FrameState {
         centre: [x0 + g(CENTRE) as f64, y0 + g(CENTRE + 4) as f64],
         rect: [x0 as f32, y0 as f32, (x0 + w) as f32, (y0 + h) as f32],
         section,
-        range,
+        range: reach.filter(|_| full).map_or(range, |r| range.max(fog_range(r))),
         puffs: read_puffs(m, section, range),
         cars: Vec::new(),
         fall: Vec::new(),
@@ -1402,10 +1477,17 @@ impl Builder<'_> {
         if !seen[0] && !seen[1] {
             return;
         }
+        // over another quad: nearer along the lines of sight, the same picture
+        let k = if q.over == 0 {
+            1.0
+        } else {
+            let far = d.iter().map(|d| dot(d, d)).fold(0.0, f64::max).sqrt();
+            1.0 - q.over as f64 * (OVER_PULL / far.max(1e-3)).min(OVER_PART)
+        };
         let turn = TURNS[(q.turn & 7) as usize];
-        let v: [u32; 4] = std::array::from_fn(|k| {
-            let shade = self.shade(&d[k]);
-            self.push(d[k], CORNERS[turn[k]], shade)
+        let v: [u32; 4] = std::array::from_fn(|i| {
+            let shade = self.shade(&d[i]);
+            self.push(d[i].map(|v| v * k), CORNERS[turn[i]], shade)
         });
         let list = &mut self.lists[mat as usize];
         if seen[0] {
@@ -2250,6 +2332,39 @@ mod tests {
         assert!(parse_block(&[], 0).is_none());
     }
 
+    /// A wall 2 high and a wood 20 high on the same corners, as along stage 17 (section 1370).
+    fn wall_and_wood() -> Vec<Quad> {
+        let quad = |x0: f64, x1: f64, top: f64, flip: bool| {
+            let (a, b) = if flip { ([x1, 0.0, 16.0], [x0, 0.0, 0.0]) } else { ([x0, 0.0, 0.0], [x1, 0.0, 16.0]) };
+            let up = |c: [f64; 3]| [c[0], -top, c[2]];
+            let n = if flip { -1.0 } else { 1.0 };
+            Quad { corners: [up(a), up(b), b, a], normals: [[16.0 * n, 0.0, -4.0 * n]; 2], texture: 1, turn: 4, over: 0 }
+        };
+        // the near sides (wood, wall), another wall across the road, then the far sides (wall, wood)
+        vec![quad(0.0, 4.0, 20.0, false), quad(0.0, 4.0, 2.0, false), quad(30.0, 34.0, 2.0, false), quad(0.0, 4.0, 2.0, true), quad(0.0, 4.0, 20.0, true)]
+    }
+
+    #[test]
+    fn racrally_a_wall_lies_on_its_wood() {
+        let mut quads = wall_and_wood();
+        lying(&mut quads);
+        assert_eq!(quads.iter().map(|q| q.over).collect::<Vec<_>>(), [0, 1, 0, 0, 1]);
+        // drawn: the same places on the screen, nearer than the wood wherever the two meet
+        let fs = FrameState { pos: [60.0, -3.0, -40.0], ..step(0.0, 0.0, 0.0) };
+        let mut w = Builder { fs: &fs, full: None, vertices: Vec::new(), lists: vec![Vec::new()], painted: Vec::new() };
+        for q in &mut quads[..2] {
+            q.normals = [[0.0; 3]; 2];
+            w.quad(q, 0);
+        }
+        let at = |i: usize| w.vertices[i].pos.map(|v| v as f64 / SCALE);
+        for (wood, wall) in [(2, 6), (3, 7)] {
+            let (a, b) = (at(wood), at(wall));
+            let k = b[0] / a[0];
+            assert!((0.98..0.9999).contains(&k), "{k}");
+            (0..3).for_each(|i| assert!((b[i] - a[i] * k).abs() < 1e-3));
+        }
+    }
+
     #[test]
     fn a_sprite_picture_and_its_keyed_copy() {
         // two rows of 4: `. 5 0 .` and `7 8 9 1`
@@ -2475,27 +2590,32 @@ mod tests {
         assert!(curve(&[3; 300]).iter().all(|&l| l == 3.0));
     }
 
-    /// The game's fog (`370ec` on the table at `f8a04`): thinnest (a step of 1) and thick.
+    /// The game's fog as `370ec` leaves it: thinnest to thickest (a step of 1 to 4.98 on the table at `f8a04`).
     #[test]
     fn racrally_the_fog_comes_evenly() {
-        let table = [(0, 0), (64, 1), (128, 2), (160, 3), (192, 4), (224, 5), (256, 6), (288, 7), (320, 8), (352, 9), (384, 10), (400, 11), (416, 12), (432, 13), (448, 14), (464, 15), (480, 16)];
-        for step in [1.0, 2.5, 4.98] {
-            let game = |d: f32| table.iter().rev().find(|t| t.0 as f32 <= d * step).unwrap().1;
-            let reach = (480.0f32 / step).ceil() as usize;
-            let levels: Vec<u8> = std::iter::repeat_n(0, 256).chain((0..reach + 252).map(|d| game(d as f32))).collect();
-            let (limit, c) = fog_curve(&levels).unwrap();
+        let thinnest = [(0, 0), (64, 1), (128, 2), (160, 3), (192, 4), (224, 5), (256, 6), (288, 7), (320, 8), (352, 9), (384, 10), (400, 11), (416, 12), (432, 13), (448, 14), (464, 15), (480, 16)];
+        let table: Vec<u8> = (0..1024).map(|d| thinnest.iter().rev().find(|t| t.0 <= d).unwrap().1).collect();
+        for (density, reach) in [(0, 480.0), (96, 192.0), (255, 97.0)] {
+            let levels = thick_fog(&table, density);
+            assert_eq!((levels.len(), fog_reach(&levels)), (1024, Some(reach)));
+            // (what it was read from before, `SHADE_LIMIT` and no further: no full fog in it, so the game's wall was shown)
+            assert_eq!(fog_reach(&levels[..256 + reach as usize - 4 + 1]), None);
+            let (limit, c) = fog_curve(reach);
             let at = |d: f32| {
                 let i = (256.0 + d).clamp(0.0, limit) / limit * 511.0;
                 let k = (i as usize).min(510);
                 c[k] + (c[k + 1] - c[k]) * (i - k as f32)
             };
-            let r = reach as f32;
-            // clear at the eye, half fogged where the game is, all fog at the end and not before the game's
-            assert!(at(0.0) < 0.2 && (at(0.59 * r) - 48.0 / 7.0).abs() < 0.2 && at(r) < 13.0 && at(2.0 * r) == 16.0, "{step}");
-            // never thicker all at once: no tenth of the reach takes more than its even share
-            assert!((0..20).all(|k| (0.0..1.3).contains(&(at((k + 1) as f32 * 0.1 * r) - at(k as f32 * 0.1 * r)))), "{step}");
+            // clear at the eye, half fogged where the game is, something still to be seen where the game's ends
+            assert!(at(0.0) < 0.3 && (at(0.59 * reach) - 48.0 / 7.0).abs() < 0.2 && (9.5..10.5).contains(&at(reach)), "{density}");
+            // ever slower, never all at once: a tenth of the reach takes a twelfth of it at most; no edge at its end
+            let steps: Vec<f32> = (0..36).map(|k| at((k + 1) as f32 * 0.1 * reach) - at(k as f32 * 0.1 * reach)).collect();
+            assert!(steps.iter().all(|s| (-0.001..1.45).contains(s)) && steps.windows(2).all(|w| w[1] < w[0] + 0.05), "{density}: {steps:?}");
+            assert!(at(3.3 * reach) > 15.7 && at(FOG_END * reach) > 15.99 && at(9.0 * reach) == 16.0, "{density}");
         }
-        assert!(fog_curve(&[3; 300]).is_none() && fog_curve(&[16; 300]).is_none());
+        assert_eq!((fog_reach(&[3; 300]), fog_reach(&[16; 300])), (None, None));
+        // as far as it lets see; in thick fog the game's 40 sections are enough
+        assert_eq!([480.0, 192.0, 97.0].map(fog_range), [105, 42, 22]);
     }
 
     /// (`fba10`, `fa910`: each colour mixed, then the nearest of the palette's: a stage's black to white.)

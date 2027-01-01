@@ -136,10 +136,13 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
         m.install_observer("survey: main view drawn", 0x37165, survey)?;
     }
     super::racrally_scene::install(m)?;
+    super::racrally_rumble::install(m)?;
     m.install_observer("automatic gears: 1st from neutral", 0x2bdfe, auto_first)?;
     m.install_observer("headlights: how bright with their damage", 0x28dcc, steady_lights)?;
     m.install_observer("settings file looked for", 0x19d83, settings_wanted)?;
     m.install_observer("driving: pause and retire keys", 0x2a7ba, driving_keys)?;
+    m.install_observer("menus: to another page", 0x1941f, menu_next)?;
+    m.install_observer("menus: no key", 0x191b3, menu_idle)?;
     m.install_observer("menus: joystick looked at", 0x1c154, menu_stick)?;
     m.install_observer("menus: joystick repeat", 0x1c1d5, menu_repeat)?;
     m.install_hook("joystick: gameport timing", 0x1ee21, &[0x66, 0xba, 0x01, 0x02, 0x33, 0xc0, 0xee], gameport)?;
@@ -451,6 +454,10 @@ fn page_flip(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
     SINCE_KEYS.store(u32::MAX, Relaxed);
     ASKED.store(0, Relaxed);
     super::racrally_scene::shown_all();
+    // (a stage takes it for the player's car at its start: `2df1c`)
+    if let Some(gears) = gears_byte(AUTOMATIC_GEARS.load(Relaxed)) {
+        unsafe { mem::wr8(m.img.link(0x76378), gears) };
+    }
     show(m);
     deliver(m);
     HookResult::Resume(tramp)
@@ -516,6 +523,19 @@ fn fade_palette(m: &mut Machine, _: &mut HookFrame, _: u32) -> HookResult {
         }
     }
     HookResult::Return(0)
+}
+
+/// The settings' "Automatic gears" (Gameplay): 1 on, 0 off, `UNSET`: as the game has it. The game's byte `[76378]` is
+/// the other way round (0 = automatic).
+static AUTOMATIC_GEARS: AtomicU32 = AtomicU32::new(UNSET);
+const UNSET: u32 = u32::MAX;
+
+pub fn set_automatic_gears(on: bool) {
+    AUTOMATIC_GEARS.store(on as u32, Relaxed);
+}
+
+fn gears_byte(setting: u32) -> Option<u8> {
+    (setting != UNSET).then_some((setting == 0) as u8)
 }
 
 /// The settings' "Automatic 1st gear" (Gameplay; read live).
@@ -586,17 +606,124 @@ fn steady_lights(_: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
 }
 
 // ---------------------------------------------------------------------------------------
+// The game's Control Options page (`15f84`). Our menu has its options: Controller and its calibration, Joystick
+// Acceleration and Joystick Buttons belong to the virtual joystick (set at every start, `control_options`), Automatic
+// Gears is in Gameplay. Choosing the page opens our Controls tab over Game Options instead; what it has left,
+// Redefine Keyboard (`1631c`), is opened from there.
+//
+// A page's menu (`19136`): EDI = its rows of 18h bytes (+0Eh: the page a row leads to). `1941f` takes row EAX's page to
+// `[70f48]`, which is run when this one returns, and the row to start at to `[70f44]`.
+
+type Told<A> = std::sync::OnceLock<Box<dyn Fn(A) + Send + Sync>>;
+static CONTROL_OPTIONS: Told<()> = std::sync::OnceLock::new();
+static KEYS_CHOSEN: Told<[u8; 8]> = std::sync::OnceLock::new();
+
+/// What opens our Controls tab (sets `events::MENU_OPEN`).
+pub fn on_control_options(open: Box<dyn Fn() + Send + Sync>) {
+    let _ = CONTROL_OPTIONS.set(Box::new(move |()| open()));
+}
+
+/// What is told the keys the game drives with (`KEYS`' order): at the first menu, and when the player has chosen others.
+pub fn on_keys(told: Box<dyn Fn([u8; 8]) + Send + Sync>) {
+    let _ = KEYS_CHOSEN.set(told);
+}
+
+/// One of `PLAIN_PAGES` is shown.
+static PLAIN_PAGE: AtomicBool = AtomicBool::new(false);
+/// "Redefine keyboard" was chosen in our menu.
+static REDEFINE: AtomicBool = AtomicBool::new(false);
+
+/// The pages (their tables) that only lead to others and can be left for Redefine Keyboard at any time: the main menu,
+/// Game Options and its pages. In others a choice follows (`11d6e`).
+const PLAIN_PAGES: [u32; 6] = [0x11454, GAME_OPTIONS.1, 0x15c23, 0x16bc3, 0x16e18, 0x16ff5];
+/// Game Options: its page and its table. Control Options is its third row.
+const GAME_OPTIONS: (u32, u32) = (0x15a92, 0x15b06);
+
+/// Whether the game can show its Redefine Keyboard page now.
+pub fn can_redefine_keys() -> bool {
+    PLAIN_PAGE.load(Relaxed) && !in_stage()
+}
+
+/// Show it, as soon as our menu is closed.
+pub fn redefine_keys() {
+    REDEFINE.store(can_redefine_keys(), Relaxed);
+}
+
+/// `page` is shown next, its row `row` selected.
+fn next_page(m: &Machine, page: u32, row: u8) {
+    unsafe {
+        mem::wr8(m.img.link(0x70f44), row);
+        mem::wr32(m.img.link(0x70f48), m.img.link(page));
+    }
+}
+
+/// `1941f`, called when a row that leads to another page is chosen, returns to where this one is left (`19407`).
+fn menu_next(m: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
+    let page = unsafe { mem::rd32(f.edi.wrapping_add(f.eax).wrapping_add(0xe)) };
+    if page != m.img.link(0x15f84) {
+        return HookResult::Resume(tramp);
+    }
+    if f.edi == m.img.link(GAME_OPTIONS.1) {
+        // our menu, then this page again (`19319`: drawn anew, the loop goes on)
+        crate::info!("Control Options: our Controls tab");
+        if let Some(open) = CONTROL_OPTIONS.get() {
+            open(());
+        }
+        hold(m);
+        unsafe { mem::wr32(f.guest_esp(), m.img.link(0x19319)) };
+    } else {
+        // back from Redefine Keyboard
+        next_page(m, GAME_OPTIONS.0, 2);
+    }
+    HookResult::Return(0)
+}
+
+/// The menus' loop, no key pressed.
+fn menu_idle(m: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
+    thread_local!(static TOLD: std::cell::Cell<[u8; 8]> = const { std::cell::Cell::new([0; 8]) });
+    let plain = PLAIN_PAGES.iter().any(|&t| f.edi == m.img.link(t));
+    PLAIN_PAGE.store(plain, Relaxed);
+    let keys: [u8; 8] = std::array::from_fn(|i| unsafe { mem::rd8(m.img.link(0x7637b) + i as u32) });
+    if TOLD.with(|t| t.replace(keys)) != keys
+        && let Some(told) = KEYS_CHOSEN.get()
+    {
+        told(keys);
+    }
+    if REDEFINE.swap(false, Relaxed) && plain {
+        next_page(m, 0x1631c, 0);
+        return HookResult::Resume(m.img.link(0x19407));
+    }
+    HookResult::Resume(tramp)
+}
+
+// ---------------------------------------------------------------------------------------
 // The joystick.
 
 /// The counts of an axis at rest and at its ends (`calibration` tells the game).
 const REST: i32 = 1124;
 const SPAN: i32 = 1024;
 
-/// The settings file to make as the game looks for it (none is there yet), and whether for the controller.
-static MAKE_SETTINGS: std::sync::Mutex<Option<(std::path::PathBuf, bool)>> = std::sync::Mutex::new(None);
+/// The settings file to make as the game looks for it (none is there yet), whether for the controller, and whether with
+/// automatic gears.
+static MAKE_SETTINGS: std::sync::Mutex<Option<(std::path::PathBuf, bool, bool)>> = std::sync::Mutex::new(None);
 
-pub fn make_settings(path: std::path::PathBuf, controller: bool) {
-    *MAKE_SETTINGS.lock().unwrap() = Some((path, controller));
+pub fn make_settings(path: std::path::PathBuf, controller: bool, automatic_gears: bool) {
+    *MAKE_SETTINGS.lock().unwrap() = Some((path, controller, automatic_gears));
+}
+
+/// In a settings file, what the game's Control Options page set (`[76377]` and on): 54h the controls (0 keyboard,
+/// 1 joystick), 55h Automatic Gears (0 = yes), 56h Joystick Acceleration (0: forward and back; else the buttons, and the
+/// stick changes gear: `295bb`), 57h Joystick Buttons (0 as they are, else swapped: `29585`), 60h the calibration. The
+/// virtual joystick needs 56h and 57h at 0: a player who had changed them had no throttle on the triggers. 58h: the keys.
+pub fn control_options(file: &mut [u8], controller: bool, automatic_gears: bool) {
+    file[0x54..0x58].copy_from_slice(&[controller as u8, !automatic_gears as u8, 0, 0]);
+    let c = calibration();
+    file[0x60..0x60 + c.len()].copy_from_slice(&c);
+}
+
+/// Automatic Gears as a settings file has it.
+pub fn automatic_gears_in(file: &[u8]) -> bool {
+    file[0x55] == 0
 }
 
 /// The parts of the settings file `VAR\RALLYC.CFG`, from 10h on, one after the other: where the game has them and
@@ -608,25 +735,23 @@ const SETTINGS_PARTS: [(u32, usize); 8] =
 /// up and down (Q, A), camera (C), pause (P). As in the README; the controller's mapping takes its keys from the file.
 pub const KEYS: [u8; 8] = [0x68, 0x69, 0x66, 0x6b, 0x10, 0x1e, 0x2e, 0x19];
 
-/// A first settings file from the game's own defaults (`parts`, as `SETTINGS_PARTS`): "R3CI", the controls (54h:
-/// 0 keyboard, 1 joystick) with the virtual joystick's calibration, and `KEYS` (the original's are Z X ' / ; . C P).
-fn settings_file(parts: &[Vec<u8>], controller: bool) -> Vec<u8> {
+/// A first settings file from the game's own defaults (`parts`, as `SETTINGS_PARTS`): "R3CI", the `control_options`, and
+/// `KEYS` (the original's are Z X ' / ; . C P).
+fn settings_file(parts: &[Vec<u8>], controller: bool, automatic_gears: bool) -> Vec<u8> {
     let mut f = b"R3CI".to_vec();
     f.resize(0x10, 0);
     parts.iter().for_each(|p| f.extend_from_slice(p));
     f.resize(0x4000, 0);
-    f[0x54] = controller as u8;
     f[0x58..0x60].copy_from_slice(&KEYS);
-    let c = calibration();
-    f[0x60..0x60 + c.len()].copy_from_slice(&c);
+    control_options(&mut f, controller, automatic_gears);
     f
 }
 
 /// The game is about to read its settings file (`19d83`; its defaults are in place): made first if there is none.
 fn settings_wanted(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
-    if let Some((path, controller)) = MAKE_SETTINGS.lock().unwrap().take() {
+    if let Some((path, controller, automatic_gears)) = MAKE_SETTINGS.lock().unwrap().take() {
         let parts: Vec<Vec<u8>> = SETTINGS_PARTS.iter().map(|&(at, n)| (0..n as u32).map(|i| unsafe { mem::rd8(m.img.link(at) + i) }).collect()).collect();
-        match std::fs::write(&path, settings_file(&parts, controller)) {
+        match std::fs::write(&path, settings_file(&parts, controller, automatic_gears)) {
             Ok(()) => crate::info!("made {} from the game's defaults", path.display()),
             Err(e) => crate::error!("cannot write {}: {e}", path.display()),
         }
@@ -710,12 +835,26 @@ mod tests {
     #[test]
     fn first_settings_file() {
         let parts: Vec<Vec<u8>> = SETTINGS_PARTS.iter().enumerate().map(|(i, p)| vec![i as u8 + 1; p.1]).collect();
-        let f = settings_file(&parts, true);
+        let f = settings_file(&parts, true, true);
         assert_eq!((f.len(), &f[..5]), (0x4000, &b"R3CI\0"[..]));
         // the parts where the game reads them: name 10h, 31h, options 41h, 79h, 7ah, records 7bh
         assert_eq!((f[0x10], f[0x31], f[0x41], f[0x79], f[0x7a], f[0x7b], f[0x3bb7], f[0x3bbb]), (1, 2, 3, 4, 5, 6, 7, 8));
-        assert_eq!((f[0x54], &f[0x58..0x60], &f[0x60..0x79]), (1, &KEYS[..], &calibration()[..]));
-        assert_eq!(settings_file(&parts, false)[0x54], 0);
+        assert_eq!((&f[0x54..0x58], &f[0x58..0x60], &f[0x60..0x79]), (&[1, 0, 0, 0][..], &KEYS[..], &calibration()[..]));
+        assert_eq!(settings_file(&parts, false, false)[0x54..0x58], [0, 1, 0, 0]);
+    }
+
+    /// A player's file: the joystick's two options back to what the triggers need, the keys and the rest untouched.
+    #[test]
+    fn control_options_at_every_start() {
+        let mut f: Vec<u8> = (0..0x4000).map(|i| i as u8 | 1).collect();
+        let before = f.clone();
+        assert!(!automatic_gears_in(&f));
+        control_options(&mut f, true, true);
+        assert_eq!(f[0x54..0x58], [1, 0, 0, 0]);
+        assert!(automatic_gears_in(&f));
+        assert_eq!((&f[..0x54], &f[0x58..0x60], &f[0x79..]), (&before[..0x54], &before[0x58..0x60], &before[0x79..]));
+        // the game's byte is the other way round; nothing written before the settings are known
+        assert_eq!([UNSET, 0, 1].map(gears_byte), [None, Some(1), Some(0)]);
     }
 
     #[test]
