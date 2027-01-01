@@ -22,8 +22,6 @@ rates and controller support around it.
 > [!IMPORTANT]
 > No game files are included. You need your own Network Q RAC Rally Championship CD.
 
-This project was called *RAC Rally Recomp* until version 0.1.0, and the repository keeps that name.
-
 ## What this project is (and what it isn't)
 
 This project is about keeping an old game going: getting it to work on modern systems, in a way that suits modern screens and modern
